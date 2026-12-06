@@ -376,10 +376,18 @@ def find_train(lat, lon, date_iso, arrive, _key):
     return best
 
 
+def _route_image_version():
+    import os
+    return os.path.getmtime(os.path.join(os.path.dirname(os.path.abspath(__file__)), "route_image.py"))
+
+
 @st.cache_data(show_spinner=False, max_entries=50)
-def route_png(route, title, address, date_label, meet_label):
-    from route_image import render_route
-    return render_route(route, title, address, date_label, meet_label)
+def route_png(route, title, address, date_label, meet_label, version=None):
+    # 更新後も古い画像コードが残らないよう、毎回読み直す（結果はキャッシュ）
+    import importlib
+    import route_image
+    importlib.reload(route_image)
+    return route_image.render_route(route, title, address, date_label, meet_label)
 
 
 def iso_at(d, hm_text):
@@ -646,7 +654,7 @@ if use_shinjuku:
                 date_label = f"{date.month}/{date.day}({WEEKDAYS[date.weekday()]})"
                 meet = norm_time(ss.get("time_shinjuku", ""))
                 meet_label = f"新宿駅南口 {meet} 集合 ／ 現地集合 {arrive}" if meet else f"現地集合 {arrive}"
-                png = route_png(route, venue_name or "会場", address, date_label, meet_label)
+                png = route_png(route, venue_name or "会場", address, date_label, meet_label, _route_image_version())
                 with st.expander("📷 経路の画像（LINEで送れます）", expanded=True):
                     st.image(png, width="stretch")
                     st.download_button("⬇️ 画像を保存", png, file_name=f"経路_{date.month}-{date.day}.png",
