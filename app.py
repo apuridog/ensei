@@ -1,180 +1,566 @@
-import streamlit as st
 import re
-from datetime import datetime
 import urllib.parse
+from datetime import date as date_cls, datetime
 
-st.set_page_config(page_title="遠征告知ツール", layout="centered")
+import requests
+import streamlit as st
+
+try:
+    import jpholiday  # 祝日の自動判定用（requirements.txt に追加）
+except ImportError:
+    jpholiday = None
+
+st.set_page_config(page_title="遠征告知ツール", page_icon="🏀", layout="centered")
 st.title("🏀 遠征告知作成ツール")
 
-# --- 初期値の設定 ---
-if 'target_date' not in st.session_state: st.session_state.target_date = datetime.now()
-if 'venue_name' not in st.session_state: st.session_state.venue_name = "江戸川区立小松川第二中学校"
-if 'time_shinjuku' not in st.session_state: st.session_state.time_shinjuku = "6:50"
-if 'time_local' not in st.session_state: st.session_state.time_local = "7:50"
-if 'match_start' not in st.session_state: st.session_state.match_start = "8:00"
-if 'match_end' not in st.session_state: st.session_state.match_end = "12:30"
+# ==========================================
+# 定数
+# ==========================================
+WEEKDAYS = ["月", "火", "水", "木", "金", "土", "日"]
+GENDERS = ["男子", "女子", "男女"]
+AGE_GROUPS = ["U10", "U12", "U13", "U14", "U15", "U12/14", "U12/15", "その他（手入力）"]
+PARKING_OPTIONS = ["無し（近隣コインパーキング等を利用）", "有り", "未定"]
+VENUE_SUFFIX = r"(?:中学校|小学校|高等学校|高校|大学|体育館|スポーツセンター|総合体育館|アリーナ|ドーム|武道館|センター)"
+TIME_RE = r"(\d{1,2})\s*[:：]\s*(\d{2})"
+SHINJUKU_BUFFER = 10  # 新宿集合＝乗る電車の発車時刻の10分前
+
+# NAVITIME API（RapidAPI経由。Secrets に RAPIDAPI_KEY を入れると有効）
+SPOT_HOST = "navitime-spot.p.rapidapi.com"             # 会場名 → 住所・緯度経度
+ROUTE_HOST = "navitime-route-totalnavi.p.rapidapi.com"  # 乗換検索（ドアtoドア）
+SHINJUKU_COORD = "35.6876,139.7005"   # 新宿駅南口
+TOKYO_COORD = "35.6812,139.7671"      # 会場検索で東京周辺を優先するための基準点
+
+
+def load_contacts():
+    """緊急連絡先。Streamlit の Secrets に [contacts] があればそちらを優先する。"""
+    try:
+        if "contacts" in st.secrets:
+            contacts = dict(st.secrets["contacts"])
+            contacts["その他"] = ""
+            return contacts
+    except Exception:
+        pass
+    return {"鎌田": "080-4835-1204", "髙草": "080-2335-6985", "佐藤": "080-7838-1444", "その他": ""}
+
+
+CONTACTS = load_contacts()
 
 # ==========================================
-# 0. コピペで自動抽出機能
+# 初期値
 # ==========================================
-st.header("0. 案内文から自動入力 🪄")
-pasted_text = st.text_area("ここに案内文を貼り付け", height=100)
+DEFAULTS = {
+    "target_date": date_cls.today(),
+    "venue_name": "江戸川区立小松川第二中学校",
+    "address": "東京都江戸川区小松川２丁目１０−２",
+    "use_shinjuku": True,
+    "time_shinjuku": "6:50",
+    "time_local": "7:50",
+    "match_start": "8:00",
+    "match_end": "12:30",
+    "gender": "男子",
+    "age_group": "U10",
+    "age_custom": "",
+    "fee_option": "無し",
+    "fee": "1,000円",
+    "parking_status": PARKING_OPTIONS[0],
+    "parking_notes": "",
+    "venue_notes": "",
+    "extra_notes": "",
+    "train_dep": "",
+    "venue_coord": None,   # (緯度, 経度)
+    "venue_cands": [],     # 会場検索の候補
+    "route_key": None,     # 前回電車を検索した条件
+    "show_train": True,
+}
+for k, v in DEFAULTS.items():
+    st.session_state.setdefault(k, v)
 
-if st.button("✨ テキストから日時や場所を自動入力"):
-    if pasted_text:
-        date_match = re.search(r'(\d{1,2})\s*[月/]\s*(\d{1,2})', pasted_text)
-        if date_match:
-            try:
-                y_now = datetime.now().year
-                st.session_state.target_date = datetime(y_now, int(date_match.group(1)), int(date_match.group(2)))
-            except: pass
-
-        shinjuku_match = re.search(r'新宿.*?(\d{1,2}[:：]\d{2})', pasted_text)
-        if shinjuku_match: st.session_state.time_shinjuku = shinjuku_match.group(1).replace('：', ':')
-
-        local_match = re.search(r'現地.*?(\d{1,2}[:：]\d{2})', pasted_text)
-        if local_match: st.session_state.time_local = local_match.group(1).replace('：', ':')
-
-        match_time = re.search(r'(\d{1,2}[:：]\d{2})\s*[~〜-]\s*(\d{1,2}[:：]\d{2})', pasted_text)
-        if match_time:
-            st.session_state.match_start = match_time.group(1).replace('：', ':')
-            st.session_state.match_end = match_time.group(2).replace('：', ':')
-
-        v_regex = r'([^\s　【】＜＞<>\[\]()（）]+(?:中学校|高校|体育館|スポーツセンター|アリーナ|ドーム))'
-        venue_match = re.search(v_regex, pasted_text)
-        if venue_match:
-            st.session_state.venue_name = venue_match.group(1)
-
-        st.success("読み込み完了！")
 
 # ==========================================
-# 1. 会場・住所の設定
+# ヘルパー
 # ==========================================
-st.header("1. 会場・住所の設定")
-venue_name = st.text_input("会場名", key="venue_name")
+def norm_time(text):
+    """'７：５０' や '7:5O' などを '7:50' にそろえる。読めなければ None。"""
+    if not text:
+        return None
+    text = text.translate(str.maketrans("０１２３４５６７８９：", "0123456789:"))
+    m = re.search(TIME_RE, text)
+    if not m:
+        return None
+    h, mi = int(m.group(1)), int(m.group(2))
+    if h > 23 or mi > 59:
+        return None
+    return f"{h}:{mi:02}"
 
-encoded_venue = urllib.parse.quote(venue_name)
-google_maps_search_url = f"https://www.google.com/maps/search/?api=1&query={encoded_venue}"
 
-st.link_button("📍 Googleマップで住所を検索", google_maps_search_url)
-address = st.text_input("会場住所", "東京都江戸川区小松川２丁目１０−２")
+def guess_date(month, day, weekday=None, year=None):
+    """年が無い日付を補う。曜日が書かれていれば曜日が合う年を優先し、
+    無ければ「今日以降で一番近い日」にする（12月に1月の案内を貼っても来年になる）。"""
+    if year:
+        try:
+            return date_cls(year, month, day)
+        except ValueError:
+            return None
+    today = date_cls.today()
+    candidates = []
+    for y in (today.year - 1, today.year, today.year + 1):
+        try:
+            candidates.append(date_cls(y, month, day))
+        except ValueError:
+            pass
+    if weekday in WEEKDAYS:
+        matched = [d for d in candidates if WEEKDAYS[d.weekday()] == weekday]
+        if matched:
+            future = [d for d in matched if d >= today]
+            return future[0] if future else matched[-1]
+    future = [d for d in candidates if d >= today]
+    return future[0] if future else None
+
+
+def shift_time(t, minutes):
+    """'7:50' を minutes 分ずらす。読めなければ None。"""
+    t = norm_time(t)
+    if not t:
+        return None
+    h, m = map(int, t.split(":"))
+    total = min(max(h * 60 + m + minutes, 0), 23 * 60 + 59)
+    return f"{total // 60}:{total % 60:02}"
+
+
+def update_shinjuku():
+    """乗る電車の発車時刻が入ったら、その10分前を新宿集合にする。"""
+    t = shift_time(st.session_state.get("train_dep", ""), -SHINJUKU_BUFFER)
+    if t:
+        st.session_state.time_shinjuku = t
+
+
+def normalize_text(text):
+    return text.translate(str.maketrans(
+        "０１２３４５６７８９：／～－−（）ＵｕＡＢ", "0123456789:/〜--()UuAB"))
+
+
+def parse_text(text):
+    """文章から項目を読み取る（APIキーが無いときの簡易版）。読み取れた項目だけ dict で返す。"""
+    t = normalize_text(text)
+    r = {}
+
+    # 日付：2027年1月23日(土)、9月26日（土）、1/10 など。「U12/15」は日付と誤読しない
+    m = re.search(r"(?<![\dUu/\-])(?:(\d{4})\s*[年/.]\s*)?(\d{1,2})\s*[月/]\s*(\d{1,2})日?\s*(?:\(\s*([月火水木金土日])[^)]*\))?", t)
+    if m:
+        d = guess_date(int(m.group(2)), int(m.group(3)), m.group(4), int(m.group(1)) if m.group(1) else None)
+        if d:
+            r["date"] = d
+
+    # 試合時間：9:00-17:00、8:00〜12:30
+    m = re.search(TIME_RE + r"\s*[~〜\-ー]\s*" + TIME_RE, t)
+    if m:
+        r["match_start"] = f"{int(m.group(1))}:{m.group(2)}"
+        r["match_end"] = f"{int(m.group(3))}:{m.group(4)}"
+
+    m = re.search(r"新宿[^\n]*?" + TIME_RE, t)
+    if m:
+        r["time_shinjuku"] = f"{int(m.group(1))}:{m.group(2)}"
+    m = re.search(r"(?:現地|開場)[^\n]*?" + TIME_RE, t)
+    if m:
+        r["time_local"] = f"{int(m.group(1))}:{m.group(2)}"
+
+    # 会場名：「会場ー○○」「会場：○○」を優先し、無ければ学校名・体育館名を探す
+    m = re.search(r"会場\s*[ー:\-は]?\s*([^\s()【】<>＜＞]+)", t)
+    if not m:
+        m = re.search(r"([^\s()【】<>＜＞・:、,]+" + VENUE_SUFFIX + r")", t)
+    if m:
+        r["venue_name"] = m.group(1)
+
+    # 住所：都道府県から始まり番地（数字）を含むもの。「千葉県船橋市で活動」は拾わない
+    m = re.search(r"((?:東京都|北海道|(?:大阪|京都)府|[一-龥]{2,3}県)[一-龥々ヶァ-ヴーの]*\d[\d\-丁目番地号の]*)", t)
+    if m:
+        r["address"] = m.group(1)
+
+    # カテゴリー：男子U12、U-15女子、U12/15 など
+    m = re.search(r"(男子|女子|男女)?\s*U\s*-?\s*(\d{2})(?:\s*/\s*(?:U\s*-?\s*)?(\d{2}))?\s*(男子|女子|男女)?", t, re.IGNORECASE)
+    if m:
+        r["gender"] = m.group(1) or m.group(4)
+        r["age_group"] = f"U{m.group(2)}" + (f"/{m.group(3)}" if m.group(3) else "")
+
+    # 参加費
+    m = re.search(r"参加費[^\n]*?([\d,]+\s*円)", t)
+    if m:
+        r["fee"] = m.group(1).replace(" ", "")
+    elif re.search(r"参加費[^\n]*?(無料|無し|なし)", t):
+        r["fee"] = "無し"
+
+    # 駐車場
+    if re.search(r"駐車(場|スペース)[^\n]*?(ございません|ありません|無し|なし|不可)", t):
+        r["parking"] = "無し"
+    elif re.search(r"駐車(場|スペース)[^\n]*?(あり|有り|ございます|可)", t):
+        r["parking"] = "有り"
+    return r
+
+
+# ---------- NAVITIME API（会場の住所・乗る電車） ----------
+def rapid_key():
+    try:
+        return st.secrets.get("RAPIDAPI_KEY")
+    except Exception:
+        return None
+
+
+def rapid_get(host, path, params, key):
+    r = requests.get(f"https://{host}{path}", params=params, timeout=20,
+                     headers={"X-RapidAPI-Key": key, "X-RapidAPI-Host": host})
+    r.raise_for_status()
+    return r.json()
+
+
+@st.cache_data(ttl=7 * 24 * 3600, show_spinner=False)
+def search_spot(word, _key):
+    """会場名からスポットを検索（同じ会場名は1週間キャッシュして回数を節約）。"""
+    data = rapid_get(SPOT_HOST, "/spot", {"word": word, "coord": TOKYO_COORD,
+                                          "consider_distance": "true", "limit": 5}, _key)
+    out = []
+    for it in data.get("items", []):
+        c = it.get("coord") or {}
+        if c.get("lat") is None:
+            continue
+        out.append({"name": it.get("name", ""), "address": it.get("address_name") or "",
+                    "coord": (c["lat"], c["lon"])})
+    return out
+
+
+def hm(iso):
+    """'2027-01-23T07:42:00+09:00' → '7:42'"""
+    t = datetime.fromisoformat(iso)
+    return f"{t.hour}:{t.minute:02}"
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def find_train(lat, lon, date_iso, arrive, _key):
+    """新宿駅南口から会場に arrive までに着く経路のうち、一番遅く新宿を出る電車を返す。"""
+    h, m = map(int, arrive.split(":"))
+    data = rapid_get(ROUTE_HOST, "/route_transit", {
+        "start": SHINJUKU_COORD, "goal": f"{lat},{lon}",
+        "goal_time": f"{date_iso}T{h:02}:{m:02}:00", "limit": 5}, _key)
+    best = None
+    for item in data.get("items", []):
+        secs = item.get("sections", [])
+        legs, first_dep, walk_end = [], None, 0
+        for i, sec in enumerate(secs):
+            if "from_time" not in sec:          # 駅などの地点
+                continue
+            if sec.get("move") == "walk":
+                if i == len(secs) - 2:          # 最後の徒歩（駅→会場）
+                    walk_end = sec.get("time", 0)
+                continue
+            frm = secs[i - 1].get("name", "") if i > 0 else ""
+            to = secs[i + 1].get("name", "") if i + 1 < len(secs) else ""
+            legs.append(f"{sec.get('line_name', '')}　{frm} {hm(sec['from_time'])}発 → {to} {hm(sec['to_time'])}着")
+            if first_dep is None:
+                first_dep = sec["from_time"]
+        if not first_dep:
+            continue
+        arrive_iso = (item.get("summary", {}).get("move", {}) or {}).get("to_time") or secs[-2]["to_time"]
+        cand = {"dep_iso": first_dep, "dep": hm(first_dep), "arrive": hm(arrive_iso),
+                "legs": legs, "walk_end": walk_end,
+                "first_line": legs[0].split("　")[0] if legs else ""}
+        if best is None or first_dep > best["dep_iso"]:
+            best = cand
+    return best
+
+
+def lookup_venue():
+    """会場名が変わったら住所と緯度経度を自動で入れる。"""
+    ss = st.session_state
+    ss.venue_cands, ss.venue_coord, ss.route_key = [], None, None
+    key, word = rapid_key(), (ss.get("venue_name") or "").strip()
+    if not key or not word:
+        return
+    try:
+        cands = search_spot(word, key)
+    except Exception as e:
+        ss["_venue_msg"] = ("warning", f"住所の自動取得に失敗しました（{e}）。手入力してください。")
+        return
+    if not cands:
+        ss.address = ""
+        ss["_venue_msg"] = ("warning", "会場が見つかりませんでした。住所を手入力してください。")
+        return
+    ss.venue_cands = cands
+    ss.venue_pick = 0
+    ss.address, ss.venue_coord = cands[0]["address"], cands[0]["coord"]
+
+
+def pick_venue():
+    ss = st.session_state
+    c = ss.venue_cands[ss.venue_pick]
+    ss.address, ss.venue_coord, ss.route_key = c["address"], c["coord"], None
+
+
+LABELS = {"date": "日付", "venue_name": "会場名", "address": "住所", "time_shinjuku": "新宿集合",
+          "time_local": "現地集合", "match_start": "試合開始", "match_end": "試合終了",
+          "gender": "性別", "age_group": "年代", "fee": "参加費", "parking": "駐車場",
+          "parking_notes": "駐車場の注意点", "venue_notes": "会場注意事項", "extra_notes": "その他"}
+
+
+def apply_result(r):
+    """読み取り結果を入力欄に反映する（ウィジェットを描く前に呼ぶこと）。"""
+    ss = st.session_state
+    for k in ("date", "venue_name", "time_shinjuku", "time_local", "match_start", "match_end",
+              "parking_notes", "venue_notes", "extra_notes"):
+        if k in r:
+            val = r[k]
+            if k in ("time_shinjuku", "time_local", "match_start", "match_end"):
+                val = norm_time(val) or val
+            ss["target_date" if k == "date" else k] = val
+    # 会場が変わったら住所・緯度経度を取り直す（案内に住所があればそれを優先）
+    if "venue_name" in r:
+        text_address = r.get("address")
+        ss.address = ""
+        lookup_venue()
+        if text_address:
+            ss.address = text_address
+    # 別の遠征なので、集合時間はこちらで決め直す
+    if "date" in r or "venue_name" in r:
+        if "time_local" not in r:
+            ss.time_local = ""
+        ss.train_dep, ss.time_shinjuku, ss.route_key = "", "", None
+    if "time_shinjuku" in r:
+        ss.use_shinjuku = True
+    if r.get("gender") in GENDERS:
+        ss.gender = r["gender"]
+    if r.get("age_group"):
+        age = r["age_group"].upper().replace("-", "")
+        if age in AGE_GROUPS:
+            ss.age_group = age
+        else:
+            ss.age_group, ss.age_custom = "その他（手入力）", age
+    if r.get("fee"):
+        if r["fee"] in ("無し", "なし", "無料"):
+            ss.fee_option = "無し"
+        else:
+            ss.fee_option, ss.fee = "有り（手入力）", r["fee"]
+    if r.get("parking") == "無し":
+        ss.parking_status = PARKING_OPTIONS[0]
+    elif r.get("parking") == "有り":
+        ss.parking_status = "有り"
+    return [LABELS[k] for k in LABELS if k in r]
+
+
+def reset_form():
+    for k, v in DEFAULTS.items():
+        st.session_state[k] = v
+    st.session_state["pasted_text"] = ""
+    st.session_state["venue_cands"], st.session_state["venue_coord"] = [], None
+
 
 # ==========================================
-# 2. 日時・スケジュールの設定
+# 0. 案内文から自動入力
+# ==========================================
+with st.expander("🪄 案内文から自動入力", expanded=True):
+    st.text_area("案内文を貼り付け", height=140, key="pasted_text",
+                 placeholder="LINEやメールで届いた案内文をそのまま貼り付け")
+    c1, c2 = st.columns(2)
+    run = c1.button("✨ 自動入力", type="primary", width="stretch")
+    c2.button("↩️ 入力をリセット", on_click=reset_form, width="stretch")
+
+if run:
+    text = st.session_state.get("pasted_text", "")
+    if not text.strip():
+        st.warning("案内文を貼り付けてください。")
+    else:
+        found = apply_result(parse_text(text))
+        if found:
+            st.success("読み込み完了：" + "・".join(found))
+            st.info("現地集合の時間を入れてください。乗る電車と新宿集合は自動で計算されます。", icon="👀")
+        else:
+            st.warning("読み取れる項目が見つかりませんでした。")
+
+
+# ==========================================
+# 1. 会場・住所
+# ==========================================
+st.header("1. 会場・住所")
+API_KEY = rapid_key()
+venue_name = st.text_input("会場名", key="venue_name", on_change=lookup_venue,
+                           help="入力してEnterを押すと住所が自動で入ります")
+if "_venue_msg" in st.session_state:
+    kind, msg = st.session_state.pop("_venue_msg")
+    getattr(st, kind)(msg)
+cands = st.session_state.venue_cands
+if len(cands) > 1:
+    st.selectbox("候補が複数あります。正しい会場を選んでください", range(len(cands)), key="venue_pick",
+                 format_func=lambda i: f"{cands[i]['name']}（{cands[i]['address']}）", on_change=pick_venue)
+address = st.text_input("会場住所", key="address")
+st.link_button(
+    "📍 Googleマップで確認",
+    "https://www.google.com/maps/search/?api=1&query=" + urllib.parse.quote(address or venue_name or "体育館"),
+)
+if not API_KEY:
+    st.caption("※ APIキー未設定のため、住所の自動入力と電車の自動計算はオフです")
+
+# ==========================================
+# 2. 日時・スケジュール
 # ==========================================
 st.header("2. 日時・スケジュール")
 col1, col2 = st.columns([2, 1])
 with col1:
-    date = st.date_input("試合日程", key="target_date")
+    date = st.date_input("試合日程", key="target_date", format="YYYY/MM/DD")
+holiday_name = jpholiday.is_holiday_name(date) if jpholiday else None
 with col2:
-    # エラーの原因になりやすい長い文字を短くしました
-    is_holiday = st.checkbox("祝日マークをつける", value=False)
+    st.write("")
+    # 日付が変わるたびに自動判定の結果で初期化される
+    is_holiday = st.checkbox("祝日マーク", value=bool(holiday_name), key=f"holiday_{date}")
+if holiday_name:
+    st.caption(f"🎌 {holiday_name}（自動判定）")
+if date < date_cls.today():
+    st.warning("⚠️ 試合日が過去の日付になっています。")
 
-col3, col4 = st.columns(2)
-with col3:
-    time_shinjuku = st.text_input("①新宿駅南口 集合時間", key="time_shinjuku")
+use_shinjuku = st.checkbox("新宿駅南口での集合あり", key="use_shinjuku")
+col4, col5, col6 = st.columns(3)
 with col4:
-    time_local = st.text_input("②現地集合 集合時間", key="time_local")
-
-col5, col6 = st.columns(2)
+    time_local = st.text_input("現地集合 集合時間", key="time_local")
 with col5:
     match_start = st.text_input("試合開始予定", key="match_start")
 with col6:
     match_end = st.text_input("試合終了予定", key="match_end")
 
-# --- 経路検索 ---
-st.subheader("🚃 新宿駅からの乗換案内")
-encoded_origin = urllib.parse.quote("新宿駅")
-encoded_destination = urllib.parse.quote(address if address else venue_name)
+time_shinjuku = ""
+route = None
+if use_shinjuku:
+    st.subheader("🚃 乗る電車と新宿駅南口の集合時間")
+    arrive = norm_time(time_local)
+    ss = st.session_state
+    if API_KEY and arrive and ss.venue_coord:
+        lat, lon = ss.venue_coord
+        try:
+            with st.spinner("乗換を検索中…"):
+                route = find_train(lat, lon, date.isoformat(), arrive, API_KEY)
+        except Exception as e:
+            route = False
+            st.warning(f"電車の自動検索に失敗しました（{e}）。下のYahoo!乗換案内で調べてください。")
+        cond = (lat, lon, date.isoformat(), arrive)
+        if route and ss.route_key != cond:
+            # 条件が変わったときだけ上書き（手で直した時刻は消さない）
+            ss.route_key = cond
+            ss.train_dep = route["dep"]
+            ss.time_shinjuku = shift_time(route["dep"], -SHINJUKU_BUFFER)
+        if route:
+            st.success(f"新宿 {route['dep']}発 → 会場 {route['arrive']}着（現地集合 {arrive} に間に合う一番遅い電車）")
+            st.caption("  \n".join(route["legs"] + ([f"徒歩 約{route['walk_end']}分で会場"] if route["walk_end"] else [])))
+        elif route is None:
+            st.warning("現地集合に間に合う電車が見つかりませんでした。下のYahoo!乗換案内で調べてください。")
+    elif API_KEY and arrive and not ss.venue_coord:
+        st.info("会場名を入れてEnterを押すと、住所と電車を自動で調べます。", icon="🚃")
 
-try:
-    local_time_obj = datetime.strptime(time_local.replace('：', ':'), "%H:%M").time()
-    y, m, d = date.year, f"{date.month:02}", f"{date.day:02}"
-    hh = f"{local_time_obj.hour:02}"
-    m1, m2 = str(local_time_obj.minute // 10), str(local_time_obj.minute % 10)
-    yahoo_url = f"https://transit.yahoo.co.jp/search/result?from={encoded_origin}&to={encoded_destination}&y={y}&m={m}&d={d}&hh={hh}&m1={m1}&m2={m2}&type=4"
-except:
-    yahoo_url = f"https://transit.yahoo.co.jp/search/result?from={encoded_origin}&to={encoded_destination}&type=4"
+    col7, col8 = st.columns(2)
+    with col7:
+        st.text_input("乗る電車の新宿発車時刻", key="train_dep", on_change=update_shinjuku,
+                      placeholder="例 7:12")
+    with col8:
+        time_shinjuku = st.text_input(f"新宿駅南口 集合時間（発車{SHINJUKU_BUFFER}分前）",
+                                      key="time_shinjuku")
+    st.checkbox("告知文に乗る電車を載せる", key="show_train")
 
-st.link_button("🟩 Yahoo!乗換案内（到着時間 指定）", yahoo_url)
+    params = {"from": "新宿駅", "to": address or venue_name, "type": "4"}  # type=4：到着時刻指定
+    if arrive:
+        hh, mm = arrive.split(":")
+        params.update({"y": date.year, "m": f"{date.month:02}", "d": f"{date.day:02}",
+                       "hh": f"{int(hh):02}", "m1": mm[0], "m2": mm[1]})
+    st.link_button("🟩 Yahoo!乗換案内で確認",
+                   "https://transit.yahoo.co.jp/search/result?" + urllib.parse.urlencode(params))
+
+# 時刻の入力チェック
+bad = [label for label, val, on in [
+    ("新宿集合", time_shinjuku, use_shinjuku and bool(time_shinjuku.strip())),
+    ("現地集合", time_local, bool(time_local.strip())),
+    ("試合開始", match_start, True),
+    ("試合終了", match_end, True),
+] if on and norm_time(val) is None]
+if not time_local.strip():
+    st.info("現地集合の時間を入れてください。", icon="⏰")
+elif bad:
+    st.warning("⚠️ 時刻の形式を確認してください（例 7:50）：" + "、".join(bad))
+else:
+    to_min = lambda t: int(norm_time(t).split(":")[0]) * 60 + int(norm_time(t).split(":")[1])
+    if use_shinjuku and time_shinjuku.strip() and to_min(time_shinjuku) >= to_min(time_local):
+        st.warning("⚠️ 新宿集合が現地集合より後になっています。")
+    if to_min(time_local) > to_min(match_start):
+        st.warning("⚠️ 現地集合が試合開始より後になっています。")
+    if to_min(match_start) >= to_min(match_end):
+        st.warning("⚠️ 試合終了が試合開始より前になっています。")
+
 
 # ==========================================
-# 3. 年代・参加費
+# 3. カテゴリー・参加費
 # ==========================================
-st.header("3. 年代・参加費")
+st.header("3. カテゴリー・参加費")
 col7, col8 = st.columns(2)
 with col7:
-    gender = st.selectbox("性別", ["男子", "女子", "男女"])
+    gender = st.selectbox("性別", GENDERS, key="gender")
 with col8:
-    age_group = st.selectbox("年代", ["U10", "U12", "U14", "U15", "U12/14", "U12/15"])
+    age_group = st.selectbox("年代", AGE_GROUPS, key="age_group")
+if age_group == "その他（手入力）":
+    age_group = st.text_input("年代（手入力）", key="age_custom", placeholder="例：U11")
 
-fee_option = st.radio("参加費", ["無し", "有り（手入力）"], horizontal=True)
-fee = st.text_input("金額", "1,000円") if fee_option == "有り（手入力）" else "無し"
+fee_option = st.radio("参加費", ["無し", "有り（手入力）"], horizontal=True, key="fee_option")
+fee = st.text_input("金額", key="fee") if fee_option == "有り（手入力）" else "無し"
 
 # ==========================================
 # 4. 駐車場・注意事項
 # ==========================================
 st.header("4. 駐車場・注意事項")
-
-parking_options = ["無し（近隣コインパーキング等を利用）", "有り", "未定"]
-parking_status = st.radio("駐車場の有無", parking_options, horizontal=True)
-parking_notes = st.text_input("駐車場の注意点（任意）")
-venue_notes = st.text_area("会場の注意事項（任意）")
+parking_status = st.radio("駐車場の有無", PARKING_OPTIONS, horizontal=True, key="parking_status")
+parking_notes = st.text_input("駐車場の注意点（任意）", key="parking_notes")
+venue_notes = st.text_area("会場の注意事項（任意）", key="venue_notes", placeholder="例：上履き必須、観覧は2階のみ")
+extra_notes = st.text_area("その他の連絡（任意）", key="extra_notes", placeholder="例：昼食持参、白黒ユニフォーム")
 
 # ==========================================
 # 5. 緊急連絡先
 # ==========================================
 st.header("5. 緊急連絡先")
-CONTACTS = {"鎌田": "080-4835-1204", "髙草": "080-2335-6985", "その他": ""}
 contact_choice = st.selectbox("担当者を選択", list(CONTACTS.keys()))
 col9, col10 = st.columns(2)
+default_name = "" if contact_choice == "その他" else contact_choice
 with col9:
-    contact_name = st.text_input("担当者名", contact_choice if contact_choice != "その他" else "")
+    # 担当者を切り替えると名前・電話番号も切り替わる
+    contact_name = st.text_input("担当者名", default_name, key=f"cname_{contact_choice}")
 with col10:
-    contact_phone = st.text_input("電話番号", CONTACTS.get(contact_choice, "") if contact_choice != "その他" else "")
+    contact_phone = st.text_input("電話番号", CONTACTS.get(contact_choice, ""), key=f"cphone_{contact_choice}")
 
 # ==========================================
 # 告知文の組み立て
 # ==========================================
-weeks = ["月", "火", "水", "木", "金", "土", "日"]
-day_of_week = weeks[date.weekday()]
-if is_holiday: day_of_week += "・祝"
+day_of_week = WEEKDAYS[date.weekday()] + ("・祝" if is_holiday else "")
+fmt = lambda t: norm_time(t) or t  # 全角や「7：50」も揃えて出力
 
-parking_text = f"＜駐車場＞\n・{parking_status}"
+lines = [f"【{date.month}/{date.day}({day_of_week}) {venue_name}】", "", "＜集合時間＞"]
+if use_shinjuku:
+    train_line = []
+    if st.session_state.show_train and norm_time(st.session_state.train_dep):
+        via = f"（{route['first_line']}）" if route and route["dep"] == norm_time(st.session_state.train_dep) else ""
+        train_line = [f"　※新宿 {norm_time(st.session_state.train_dep)}発の電車に乗ります{via}"]
+    lines += [f"①新宿駅南口 集合時間 {fmt(time_shinjuku) if time_shinjuku.strip() else '（調整中）'}"] + train_line + [f"②現地集合 集合時間 {fmt(time_local)}",
+              "ノートのコメント欄に移動方法をお願いします。"]
+else:
+    lines += [f"・現地集合 集合時間 {fmt(time_local)}"]
+lines += ["", "＜カテゴリー＞", f"{gender}{age_group}",
+          "", "＜試合時間（予定）＞", f"・{fmt(match_start)}~{fmt(match_end)}",
+          "", "＜参加費＞", fee,
+          "", "＜試合会場＞", f"・{venue_name}"]
+if address:
+    lines.append(address)
+lines += ["", "＜駐車場＞", f"・{parking_status}"]
 if parking_notes:
-    parking_text += f"\n※{parking_notes}"
-
-venue_notes_text = ""
-if venue_notes:
-    venue_notes_text = f"\n\n＜会場注意事項＞\n{venue_notes}"
-
-result_text = f"""【{date.month}/{date.day}({day_of_week}) {venue_name}】
-
-＜集合時間＞
-①新宿駅南口 集合時間 {time_shinjuku}
-②現地集合 集合時間 {time_local}
-ノートのコメント欄に移動方法をお願いします。
-
-＜カテゴリー＞
-{gender}{age_group}
-
-＜試合時間（予定）＞
-・{match_start}~{match_end}
-
-〈参加費〉
-{fee}
-
-＜試合会場＞
-・{venue_name}
-{address}
-
-{parking_text}{venue_notes_text}
-
-＜緊急連絡先〉
-・{contact_name}
-{contact_phone}
-＊当日急な体調不良やトラブルなどありましたらご連絡ください。"""
+    lines.append(f"※{parking_notes}")
+if venue_notes.strip():
+    lines += ["", "＜会場注意事項＞", venue_notes.strip()]
+if extra_notes.strip():
+    lines += ["", "＜その他＞", extra_notes.strip()]
+lines += ["", "＜緊急連絡先＞", f"・{contact_name}", contact_phone,
+          "＊当日急な体調不良やトラブルなどありましたらご連絡ください。"]
+result_text = "\n".join(lines)
 
 st.divider()
 st.subheader("📝 完成した告知文")
-st.code(result_text, language="text")
+st.caption("右上のアイコンでコピーできます")
+st.code(result_text, language=None)
+st.link_button("💬 LINEで送る", "https://line.me/R/share?text=" + urllib.parse.quote(result_text),
+               width="stretch")
