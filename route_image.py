@@ -61,7 +61,7 @@ def _fit(draw, text, font, max_w):
     return text + "…"
 
 
-def render_route(route, title, address, date_label, meet_label=""):
+def render_route(route, title, address, date_label, meet_label="", meet_time=None):
     """route["steps"]（find_train が返す）から PNG のバイト列を作る。"""
     f_title, f_big = _font(46, True), _font(40, True)
     f_name, f_body, f_small, f_pill = _font(36, True), _font(31), _font(27), _font(29, True)
@@ -75,7 +75,8 @@ def render_route(route, title, address, date_label, meet_label=""):
     h, m = divmod(total, 60)
     d.text((PAD, y), f"{h}時間{m}分" if h else f"{m}分", font=f_title, fill=INK)
     y += 70
-    sub = f"{date_label}　{_hm(steps[0]['time'])}発 → {_hm(steps[-1]['time'])}着"
+    start_label = f"{meet_time}集合" if meet_time else f"{_hm(steps[0]['time'])}発"
+    sub = f"{date_label}　{start_label} → {_hm(steps[-1]['time'])}着"
     if route.get("fare"):
         sub += f"　IC {route['fare']:,}円" + ("＋バス代" if route.get("has_bus") else "")
     d.text((PAD, y), sub, font=f_body, fill=SUB)
@@ -106,7 +107,7 @@ def render_route(route, title, address, date_label, meet_label=""):
         if s["kind"] == "start":
             d.ellipse((LINE_X - 14, y + 8, LINE_X + 14, y + 36), outline=INK, width=6)
             d.text((TEXT_X, y), s["name"], font=f_name, fill=INK)
-            t = _hm(s["time"]) + "発"
+            t = f"{meet_time}集合" if meet_time else _hm(s["time"]) + "発"
             d.text((RIGHT - d.textlength(t, font=f_big), y - 2), t, font=f_big, fill=INK)
             nodes.append((y + 22, None))
             y += 80
