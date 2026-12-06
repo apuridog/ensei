@@ -77,7 +77,7 @@ def render_route(route, title, address, date_label, meet_label=""):
     y += 70
     sub = f"{date_label}　{_hm(steps[0]['time'])}発 → {_hm(steps[-1]['time'])}着"
     if route.get("fare"):
-        sub += f"　IC {route['fare']:,}円"
+        sub += f"　IC {route['fare']:,}円" + ("＋バス代" if route.get("has_bus") else "")
     d.text((PAD, y), sub, font=f_body, fill=SUB)
     y += 56
     # 乗る路線のチップ
@@ -123,7 +123,9 @@ def render_route(route, title, address, date_label, meet_label=""):
             col = _color(s.get("color"))
             d.ellipse((LINE_X - 22, y, LINE_X + 22, y + 44), fill=BG, outline=col, width=7)
             nodes.append((y + 22, col))
-            name = s["name"] if s["name"].endswith("駅") else s["name"] + "駅"
+            name = s["name"] if s.get("bus") or s["name"].endswith("駅") else s["name"] + "駅"
+            if s.get("bus") and not name.endswith(("駅", "停", "前")):
+                name += "（バス停）"
             d.text((TEXT_X, y), _fit(d, name, f_name, RIGHT - TEXT_X - 260), font=f_name, fill=INK)
             times = []
             if s.get("arr"):
@@ -153,7 +155,8 @@ def render_route(route, title, address, date_label, meet_label=""):
             if info:
                 d.text((TEXT_X, y), info, font=f_small, fill=SUB)
                 y += 44
-            stops = f"{s['stops']}駅（{s['minutes']}分）" if s.get("stops") else f"{s['minutes']}分乗車"
+            stops = (f"{s['stops']}駅（{s['minutes']}分）" if s.get("stops") else
+                     f"バス {s['minutes']}分" if s.get("bus") else f"{s['minutes']}分乗車")
             d.text((TEXT_X, y), stops, font=f_small, fill=SUB)
             y += 56
             # 次の駅の丸まで縦線を引く（丸より先に描くので、あとで丸を上書き）

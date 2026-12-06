@@ -2,7 +2,7 @@ import re
 import time
 import unicodedata
 import urllib.parse
-from datetime import date as date_cls, datetime
+from datetime import date as date_cls, datetime, timedelta
 
 import requests
 import streamlit as st
@@ -31,6 +31,8 @@ SPOT_HOST = "navitime-spot.p.rapidapi.com"             # 会場名 → 住所・
 ROUTE_HOST = "navitime-route-totalnavi.p.rapidapi.com"  # 乗換検索（ドアtoドア）
 SHINJUKU_COORD = "35.6876,139.7005"   # 新宿駅南口
 TOKYO_COORD = "35.6812,139.7671"      # 会場検索で東京周辺を優先するための基準点
+BUS_WALK_MIN = 15   # 駅から会場まで徒歩これ以上なら「バスが早いかも」と知らせる
+BUS_COLOR = "#E8A33D"
 QUOTA_STOP = 20   # 無料枠（月500回）の残りがこの回数以下になったら自動検索を止める
 API_NAMES = {SPOT_HOST: "住所検索（NAVITIME Spot）", ROUTE_HOST: "電車検索（NAVITIME Route）"}
 
@@ -75,6 +77,8 @@ DEFAULTS = {
     "venue_cands": [],     # 会場検索の候補
     "route_key": None,     # 前回電車を検索した条件
     "show_train": True,
+    "use_bus": False,
+    "bus_from": "", "bus_line": "", "bus_dep": "", "bus_to": "", "bus_arr": "", "bus_walk": 3,
 }
 for k, v in DEFAULTS.items():
     st.session_state.setdefault(k, v)
@@ -261,9 +265,9 @@ def quota_caption():
 
 
 @st.cache_data(ttl=7 * 24 * 3600, show_spinner=False)
-def search_spot(word, _key):
-    """会場名からスポットを検索（同じ会場名は1週間キャッシュして回数を節約）。"""
-    data = rapid_get(SPOT_HOST, "/spot", {"word": word, "coord": TOKYO_COORD,
+def search_spot(word, _key, near=TOKYO_COORD):
+    """会場名・バス停名からスポットを検索（同じ名前は1週間キャッシュして回数を節約）。"""
+    data = rapid_get(SPOT_HOST, "/spot", {"word": word, "coord": near,
                                           "consider_distance": "true", "limit": 5}, _key)
     out = []
     for it in data.get("items", []):
@@ -376,6 +380,41 @@ def find_train(lat, lon, date_iso, arrive, _key):
 def route_png(route, title, address, date_label, meet_label):
     from route_image import render_route
     return render_route(route, title, address, date_label, meet_label)
+
+
+def iso_at(d, hm_text):
+    h, m = map(int, norm_time(hm_text).split(":"))
+    return f"{d.isoformat()}T{h:02}:{m:02}:00+09:00"
+
+
+def add_bus(d, bus, venue_coord, key):
+    """電車＋バスの経路を作る。電車はバス停まで（バス発車の2分前に着く）を自動検索し、
+    そのあとに手入力のバス区間と徒歩をつなげる。"""
+    near = f"{venue_coord[0]},{venue_coord[1]}"
+    stops = search_spot(bus["from"], key, near)
+    if not stops:
+        raise RuntimeError(f"バス停「{bus['from']}」が見つかりません。名前を確認してください")
+    blat, blon = stops[0]["coord"]
+    train = find_train(blat, blon, d.isoformat(), shift_time(bus["dep"], -2), key)
+    if not train:
+        raise RuntimeError("バスに間に合う電車が見つかりませんでした")
+    r = dict(train)
+    steps = [dict(x) for x in train["steps"]]
+    dep_iso, arr_iso = iso_at(d, bus["dep"]), iso_at(d, bus["arr"])
+    goal_iso = (datetime.fromisoformat(arr_iso) + timedelta(minutes=bus["walk"])).isoformat()
+    steps[-1] = {"kind": "station", "name": bus["from"], "arr": None, "dep": dep_iso,
+                 "color": BUS_COLOR, "bus": True}
+    bus_min = int((datetime.fromisoformat(arr_iso) - datetime.fromisoformat(dep_iso)).total_seconds() // 60)
+    steps += [{"kind": "ride", "line": bus["line"] or "路線バス", "color": BUS_COLOR, "dest": bus.get("dest"),
+               "minutes": bus_min, "bus": True},
+              {"kind": "station", "name": bus["to"], "arr": arr_iso, "dep": None, "color": BUS_COLOR, "bus": True}]
+    if bus["walk"]:
+        steps.append({"kind": "walk", "minutes": bus["walk"]})
+    steps.append({"kind": "goal", "time": goal_iso})
+    r.update(steps=steps, arrive=hm(goal_iso), walk_end=bus["walk"], has_bus=True,
+             legs=train["legs"] + [f"{bus['line'] or '路線バス'}　{bus['from']} {norm_time(bus['dep'])}発 → "
+                                   f"{bus['to']} {norm_time(bus['arr'])}着"])
+    return r
 
 
 def lookup_venue():
@@ -549,19 +588,58 @@ if use_shinjuku:
         except Exception as e:
             route = False
             st.warning(f"電車を自動で調べられませんでした：{short_err(e)}。下のYahoo!乗換案内で調べてください。")
-        cond = (lat, lon, date.isoformat(), arrive)
+        # ---- バス（駅から遠い会場） ----
+        if route:
+            alight = next((x["name"] for x in reversed(route["steps"]) if x["kind"] == "station"), "")
+            long_walk = route["walk_end"] >= BUS_WALK_MIN
+            if long_walk and not ss.use_bus:
+                st.warning(f"🚌 {alight}駅から会場まで徒歩 約{route['walk_end']}分です。バスを使うと早いかもしれません。")
+            with st.expander("🚌 バスを使う（バス停と時刻を入れると、電車・集合時間・画像に反映）",
+                             expanded=long_walk or ss.use_bus):
+                yparams = {"from": f"{alight}駅" if alight else "新宿駅", "to": address or venue_name, "type": "4",
+                           "y": date.year, "m": f"{date.month:02}", "d": f"{date.day:02}",
+                           "hh": f"{int(arrive.split(':')[0]):02}", "m1": arrive.split(":")[1][0],
+                           "m2": arrive.split(":")[1][1]}
+                st.link_button(f"① {yparams['from']} → 会場 のバスをYahoo!乗換案内で調べる",
+                               "https://transit.yahoo.co.jp/search/result?" + urllib.parse.urlencode(yparams))
+                st.caption("② 調べたバスの内容を入れてください（新宿からバス停までの電車は自動で計算します）")
+                b1, b2 = st.columns(2)
+                b1.text_input("乗るバス停", key="bus_from", placeholder="例：祖師ヶ谷大蔵駅")
+                b2.text_input("バスの路線・系統（任意）", key="bus_line", placeholder="例：小田急バス 渋24")
+                b3, b4, b5 = st.columns(3)
+                b3.text_input("発車時刻", key="bus_dep", placeholder="例 8:12")
+                b4.text_input("降りるバス停", key="bus_to", placeholder="例：総合運動場")
+                b5.text_input("到着時刻", key="bus_arr", placeholder="例 8:25")
+                st.number_input("降りてから会場まで徒歩（分）", min_value=0, max_value=60, key="bus_walk")
+                st.checkbox("このバスを使う", key="use_bus")
+            if ss.use_bus:
+                bus = {"from": ss.bus_from.strip(), "line": ss.bus_line.strip(), "dep": ss.bus_dep,
+                       "to": ss.bus_to.strip(), "arr": ss.bus_arr, "walk": int(ss.bus_walk or 0)}
+                if not (bus["from"] and bus["to"] and norm_time(bus["dep"]) and norm_time(bus["arr"])):
+                    st.info("乗るバス停・発車時刻・降りるバス停・到着時刻を入れてください。", icon="🚌")
+                else:
+                    try:
+                        with st.spinner("バス停までの電車を検索中…"):
+                            route = add_bus(date, bus, ss.venue_coord, API_KEY)
+                    except Exception as e:
+                        st.warning(f"バスの経路を作れませんでした：{short_err(e)}")
+        bus_cond = tuple(ss.get(k) for k in ("use_bus", "bus_from", "bus_dep", "bus_to", "bus_arr", "bus_walk")) \
+            if ss.get("use_bus") else None
+        cond = (lat, lon, date.isoformat(), arrive, bus_cond)
         if route and ss.route_key != cond:
             # 条件が変わったときだけ上書き（手で直した時刻は消さない）
             ss.route_key = cond
             ss.train_dep = route["dep"]
             ss.time_shinjuku = route["meet"]
         if route:
-            st.success(f"{route['board']} {route['dep']}発 → 会場 {route['arrive']}着（現地集合 {arrive} に間に合う、移動時間が一番短い経路）")
+            kind = "電車＋バス" if route.get("has_bus") else "移動時間が一番短い経路"
+            st.success(f"{route['board']} {route['dep']}発 → 会場 {route['arrive']}着（現地集合 {arrive} に間に合う、{kind}）")
             notes = []
             if not route["at_shinjuku"]:
                 notes.append(f"新宿駅南口から{route['board']}駅まで徒歩 約{route['walk_start']}分"
                              f"（集合時間は南口を出る{SHINJUKU_BUFFER}分前にしています）")
-            st.caption("  \n".join(notes + route["legs"] + ([f"徒歩 約{route['walk_end']}分で会場"] if route["walk_end"] else [])))
+            st.caption("  \n".join(notes + route["legs"] + ([f"徒歩 約{route['walk_end']}分で会場"] if route["walk_end"] else [])
+                                    + (["※ 運賃は電車のみ（バス代は別）"] if route.get("has_bus") else [])))
             # 経路の画像（LINEで送れる）
             try:
                 date_label = f"{date.month}/{date.day}({WEEKDAYS[date.weekday()]})"
