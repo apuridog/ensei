@@ -1,3 +1,4 @@
 streamlit
 jpholiday
 requests
+pillow

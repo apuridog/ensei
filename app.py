@@ -281,47 +281,92 @@ def hm(iso):
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
+def _ride_info(sec, prev_point):
+    tr = sec.get("transport") or {}
+    dest = (tr.get("destination") or {}).get("name")
+    if not dest:
+        for ln in tr.get("links") or []:
+            dest = (ln.get("destination") or {}).get("name")
+            if dest:
+                break
+    names = [c.get("name") for c in tr.get("calling_at") or []]
+    inner = [n for n in names if n not in (prev_point.get("name"),)]
+    return {"kind": "ride", "line": tr.get("name") or sec.get("line_name", ""),
+            "color": tr.get("color"), "dest": dest, "type": tr.get("type"),
+            "getoff": tr.get("getoff"), "platform": prev_point.get("start_platform"),
+            "stops": len(inner) if inner else None,
+            "minutes": sec.get("time") or 0, "from_time": sec["from_time"], "to_time": sec["to_time"]}
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
 def find_train(lat, lon, date_iso, arrive, _key):
-    """新宿駅南口から会場に arrive までに着く経路のうち、一番遅く南口を出られるものを返す。"""
+    """新宿駅南口から会場に arrive までに着く経路のうち、移動時間が一番短いものを返す。"""
     h, m = map(int, arrive.split(":"))
     data = rapid_get(ROUTE_HOST, "/route_transit", {
         "start": SHINJUKU_COORD, "goal": f"{lat},{lon}",
-        "goal_time": f"{date_iso}T{h:02}:{m:02}:00", "limit": 5}, _key)
+        "goal_time": f"{date_iso}T{h:02}:{m:02}:00", "limit": 5,
+        "order": "time", "options": "railway_calling_at"}, _key)
     best = None
     for item in data.get("items", []):
         secs = item.get("sections", [])
         moves = [i for i, sec in enumerate(secs) if "from_time" in sec]
-        if not moves:
+        if not moves or all(secs[i].get("move") == "walk" for i in moves):
             continue
-        legs, first_dep, board, walk_start, walk_end = [], None, "", 0, 0
-        for i in moves:
-            sec = secs[i]
-            if sec.get("move") == "walk":
-                if first_dep is None:
-                    walk_start += sec.get("time", 0)   # 南口 → 乗る駅
-                elif i == moves[-1]:
-                    walk_end = sec.get("time", 0)      # 降りた駅 → 会場
+        steps, legs, first_dep, board, walk_start, walk_end = [], [], None, "", 0, 0
+        last = len(secs) - 1
+        for i, sec in enumerate(secs):
+            prev_s = secs[i - 1] if i > 0 else {}
+            next_s = secs[i + 1] if i < last else {}
+            is_ride = lambda x: "from_time" in x and x.get("move") != "walk"
+            if "from_time" not in sec:                       # 地点
+                if i == 0:
+                    steps.append({"kind": "start", "name": "新宿駅南口", "time": next_s.get("from_time")})
+                elif i == last:
+                    steps.append({"kind": "goal", "time": prev_s.get("to_time")})
+                else:
+                    steps.append({"kind": "station", "name": sec.get("name", ""),
+                                  "arr": prev_s.get("to_time") if is_ride(prev_s) else None,
+                                  "dep": next_s.get("from_time") if is_ride(next_s) else None,
+                                  "color": ((next_s if is_ride(next_s) else prev_s).get("transport") or {}).get("color"),
+                                  "exit": sec.get("gateway") if is_ride(prev_s) and not is_ride(next_s) else None})
                 continue
-            frm = secs[i - 1].get("name", "") if i > 0 else ""
-            to = secs[i + 1].get("name", "") if i + 1 < len(secs) else ""
-            legs.append(f"{sec.get('line_name', '')}　{frm} {hm(sec['from_time'])}発 → {to} {hm(sec['to_time'])}着")
+            if sec.get("move") == "walk":
+                if sec.get("time"):
+                    steps.append({"kind": "walk", "minutes": sec["time"]})
+                if first_dep is None:
+                    walk_start += sec.get("time", 0)          # 南口 → 乗る駅
+                elif i == moves[-1]:
+                    walk_end = sec.get("time", 0)             # 降りた駅 → 会場
+                continue
+            ride = _ride_info(sec, prev_s)
+            steps.append(ride)
+            frm, to = prev_s.get("name", ""), next_s.get("name", "")
+            legs.append(f"{ride['line']}　{frm} {hm(sec['from_time'])}発 → {to} {hm(sec['to_time'])}着")
             if first_dep is None:
                 first_dep, board = sec["from_time"], frm
-        if not first_dep:
-            continue
-        leave_iso = secs[moves[0]]["from_time"]       # 南口を出る時刻
-        arrive_iso = secs[moves[-1]]["to_time"]
+        leave_iso, arrive_iso = secs[moves[0]]["from_time"], secs[moves[-1]]["to_time"]
+        duration = (datetime.fromisoformat(arrive_iso) - datetime.fromisoformat(leave_iso)).total_seconds()
         at_shinjuku = board in ("新宿", "新宿駅")
         dep = hm(first_dep)
-        # 新宿駅から乗るなら「発車の10分前」、別の駅（新宿三丁目など）なら「南口を出る10分前」
-        meet = shift_time(dep if at_shinjuku else hm(leave_iso), -SHINJUKU_BUFFER)
-        cand = {"leave_iso": leave_iso, "dep": dep, "arrive": hm(arrive_iso), "board": board or "新宿",
-                "at_shinjuku": at_shinjuku, "walk_start": walk_start, "meet": meet,
-                "legs": legs, "walk_end": walk_end,
+        fare = ((item.get("summary") or {}).get("move") or {}).get("fare") or {}
+        cand = {"leave_iso": leave_iso, "duration": duration, "dep": dep, "arrive": hm(arrive_iso),
+                "board": board or "新宿", "at_shinjuku": at_shinjuku, "walk_start": walk_start,
+                # 新宿駅から乗るなら「発車の10分前」、別の駅（新宿三丁目など）なら「南口を出る10分前」
+                "meet": shift_time(dep if at_shinjuku else hm(leave_iso), -SHINJUKU_BUFFER),
+                "legs": legs, "walk_end": walk_end, "steps": steps,
+                "fare": fare.get("unit_48") or fare.get("unit_0"),
                 "first_line": legs[0].split("　")[0] if legs else ""}
-        if best is None or leave_iso > best["leave_iso"]:
+        # 移動時間が短い順。同じなら新宿を遅く出られる方
+        if best is None or (duration, -datetime.fromisoformat(leave_iso).timestamp()) < \
+                (best["duration"], -datetime.fromisoformat(best["leave_iso"]).timestamp()):
             best = cand
     return best
+
+
+@st.cache_data(show_spinner=False, max_entries=50)
+def route_png(route, title, address, date_label, meet_label):
+    from route_image import render_route
+    return render_route(route, title, address, date_label, meet_label)
 
 
 def lookup_venue():
@@ -502,12 +547,25 @@ if use_shinjuku:
             ss.train_dep = route["dep"]
             ss.time_shinjuku = route["meet"]
         if route:
-            st.success(f"{route['board']} {route['dep']}発 → 会場 {route['arrive']}着（現地集合 {arrive} に間に合う一番遅い電車）")
+            st.success(f"{route['board']} {route['dep']}発 → 会場 {route['arrive']}着（現地集合 {arrive} に間に合う、移動時間が一番短い経路）")
             notes = []
             if not route["at_shinjuku"]:
                 notes.append(f"新宿駅南口から{route['board']}駅まで徒歩 約{route['walk_start']}分"
                              f"（集合時間は南口を出る{SHINJUKU_BUFFER}分前にしています）")
             st.caption("  \n".join(notes + route["legs"] + ([f"徒歩 約{route['walk_end']}分で会場"] if route["walk_end"] else [])))
+            # 経路の画像（LINEで送れる）
+            try:
+                date_label = f"{date.month}/{date.day}({WEEKDAYS[date.weekday()]})"
+                meet = norm_time(ss.get("time_shinjuku", ""))
+                meet_label = f"新宿駅南口 {meet} 集合 ／ 現地集合 {arrive}" if meet else f"現地集合 {arrive}"
+                png = route_png(route, venue_name or "会場", address, date_label, meet_label)
+                with st.expander("📷 経路の画像（LINEで送れます）", expanded=True):
+                    st.image(png, width="stretch")
+                    st.download_button("⬇️ 画像を保存", png, file_name=f"経路_{date.month}-{date.day}.png",
+                                       mime="image/png", width="stretch")
+                    st.caption("スマホでは画像を長押しして「写真に保存」でもOKです")
+            except Exception as e:
+                st.caption(f"（経路の画像を作れませんでした：{e}）")
         elif route is None:
             st.warning("現地集合に間に合う電車が見つかりませんでした。下のYahoo!乗換案内で調べてください。")
     elif API_KEY and arrive and not ss.venue_coord:
