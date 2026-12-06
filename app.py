@@ -1,5 +1,6 @@
 import re
 import time
+import unicodedata
 import urllib.parse
 from datetime import date as date_cls, datetime
 
@@ -281,7 +282,12 @@ def hm(iso):
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
-def _ride_info(sec, prev_point):
+def nfkc(x):
+    """「ＪＲ山手線」→「JR山手線」のように全角英数字をそろえる。"""
+    return unicodedata.normalize("NFKC", x) if isinstance(x, str) else x
+
+
+def _ride_info(sec, prev_point, next_point):
     tr = sec.get("transport") or {}
     dest = (tr.get("destination") or {}).get("name")
     if not dest:
@@ -290,11 +296,14 @@ def _ride_info(sec, prev_point):
             if dest:
                 break
     names = [c.get("name") for c in tr.get("calling_at") or []]
-    inner = [n for n in names if n not in (prev_point.get("name"),)]
-    return {"kind": "ride", "line": tr.get("name") or sec.get("line_name", ""),
-            "color": tr.get("color"), "dest": dest, "type": tr.get("type"),
-            "getoff": tr.get("getoff"), "platform": prev_point.get("start_platform"),
-            "stops": len(inner) if inner else None,
+    # 乗った駅を除き、降りる駅を含めた駅数（Googleマップと同じ数え方）
+    stops = [n for n in names if n != prev_point.get("name")]
+    if names and next_point.get("name") not in stops:
+        stops.append(next_point.get("name"))
+    return {"kind": "ride", "line": nfkc(tr.get("name") or sec.get("line_name", "")),
+            "color": tr.get("color"), "dest": nfkc(dest), "type": nfkc(tr.get("type")),
+            "getoff": nfkc(tr.get("getoff")), "platform": nfkc(prev_point.get("start_platform")),
+            "stops": len(stops) if names else None,
             "minutes": sec.get("time") or 0, "from_time": sec["from_time"], "to_time": sec["to_time"]}
 
 
@@ -324,11 +333,11 @@ def find_train(lat, lon, date_iso, arrive, _key):
                 elif i == last:
                     steps.append({"kind": "goal", "time": prev_s.get("to_time")})
                 else:
-                    steps.append({"kind": "station", "name": sec.get("name", ""),
+                    steps.append({"kind": "station", "name": nfkc(sec.get("name", "")),
                                   "arr": prev_s.get("to_time") if is_ride(prev_s) else None,
                                   "dep": next_s.get("from_time") if is_ride(next_s) else None,
                                   "color": ((next_s if is_ride(next_s) else prev_s).get("transport") or {}).get("color"),
-                                  "exit": sec.get("gateway") if is_ride(prev_s) and not is_ride(next_s) else None})
+                                  "exit": nfkc(sec.get("gateway")) if is_ride(prev_s) and not is_ride(next_s) else None})
                 continue
             if sec.get("move") == "walk":
                 if sec.get("time"):
@@ -338,9 +347,9 @@ def find_train(lat, lon, date_iso, arrive, _key):
                 elif i == moves[-1]:
                     walk_end = sec.get("time", 0)             # 降りた駅 → 会場
                 continue
-            ride = _ride_info(sec, prev_s)
+            ride = _ride_info(sec, prev_s, next_s)
             steps.append(ride)
-            frm, to = prev_s.get("name", ""), next_s.get("name", "")
+            frm, to = nfkc(prev_s.get("name", "")), nfkc(next_s.get("name", ""))
             legs.append(f"{ride['line']}　{frm} {hm(sec['from_time'])}発 → {to} {hm(sec['to_time'])}着")
             if first_dep is None:
                 first_dep, board = sec["from_time"], frm
@@ -354,7 +363,7 @@ def find_train(lat, lon, date_iso, arrive, _key):
                 # 新宿駅から乗るなら「発車の10分前」、別の駅（新宿三丁目など）なら「南口を出る10分前」
                 "meet": shift_time(dep if at_shinjuku else hm(leave_iso), -SHINJUKU_BUFFER),
                 "legs": legs, "walk_end": walk_end, "steps": steps,
-                "fare": fare.get("unit_48") or fare.get("unit_0"),
+                "fare": int(fare.get("unit_48") or fare.get("unit_0") or 0) or None,
                 "first_line": legs[0].split("　")[0] if legs else ""}
         # 移動時間が短い順。同じなら新宿を遅く出られる方
         if best is None or (duration, -datetime.fromisoformat(leave_iso).timestamp()) < \
