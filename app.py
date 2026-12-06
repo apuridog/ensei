@@ -578,6 +578,7 @@ time_shinjuku = ""
 route = None
 if use_shinjuku:
     st.subheader("🚃 乗る電車と新宿駅南口の集合時間")
+    st.caption("※ 自動で調べるのは電車と徒歩だけです。バスは自動では出ないので、駅から遠い会場は下の「🚌 バスを使う」で入れてください。")
     arrive = norm_time(time_local)
     ss = st.session_state
     if API_KEY and arrive and ss.venue_coord:
