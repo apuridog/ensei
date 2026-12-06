@@ -282,7 +282,7 @@ def hm(iso):
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
 def find_train(lat, lon, date_iso, arrive, _key):
-    """新宿駅南口から会場に arrive までに着く経路のうち、一番遅く新宿を出る電車を返す。"""
+    """新宿駅南口から会場に arrive までに着く経路のうち、一番遅く南口を出られるものを返す。"""
     h, m = map(int, arrive.split(":"))
     data = rapid_get(ROUTE_HOST, "/route_transit", {
         "start": SHINJUKU_COORD, "goal": f"{lat},{lon}",
@@ -290,26 +290,36 @@ def find_train(lat, lon, date_iso, arrive, _key):
     best = None
     for item in data.get("items", []):
         secs = item.get("sections", [])
-        legs, first_dep, walk_end = [], None, 0
-        for i, sec in enumerate(secs):
-            if "from_time" not in sec:          # 駅などの地点
-                continue
+        moves = [i for i, sec in enumerate(secs) if "from_time" in sec]
+        if not moves:
+            continue
+        legs, first_dep, board, walk_start, walk_end = [], None, "", 0, 0
+        for i in moves:
+            sec = secs[i]
             if sec.get("move") == "walk":
-                if i == len(secs) - 2:          # 最後の徒歩（駅→会場）
-                    walk_end = sec.get("time", 0)
+                if first_dep is None:
+                    walk_start += sec.get("time", 0)   # 南口 → 乗る駅
+                elif i == moves[-1]:
+                    walk_end = sec.get("time", 0)      # 降りた駅 → 会場
                 continue
             frm = secs[i - 1].get("name", "") if i > 0 else ""
             to = secs[i + 1].get("name", "") if i + 1 < len(secs) else ""
             legs.append(f"{sec.get('line_name', '')}　{frm} {hm(sec['from_time'])}発 → {to} {hm(sec['to_time'])}着")
             if first_dep is None:
-                first_dep = sec["from_time"]
+                first_dep, board = sec["from_time"], frm
         if not first_dep:
             continue
-        arrive_iso = (item.get("summary", {}).get("move", {}) or {}).get("to_time") or secs[-2]["to_time"]
-        cand = {"dep_iso": first_dep, "dep": hm(first_dep), "arrive": hm(arrive_iso),
+        leave_iso = secs[moves[0]]["from_time"]       # 南口を出る時刻
+        arrive_iso = secs[moves[-1]]["to_time"]
+        at_shinjuku = board in ("新宿", "新宿駅")
+        dep = hm(first_dep)
+        # 新宿駅から乗るなら「発車の10分前」、別の駅（新宿三丁目など）なら「南口を出る10分前」
+        meet = shift_time(dep if at_shinjuku else hm(leave_iso), -SHINJUKU_BUFFER)
+        cand = {"leave_iso": leave_iso, "dep": dep, "arrive": hm(arrive_iso), "board": board or "新宿",
+                "at_shinjuku": at_shinjuku, "walk_start": walk_start, "meet": meet,
                 "legs": legs, "walk_end": walk_end,
                 "first_line": legs[0].split("　")[0] if legs else ""}
-        if best is None or first_dep > best["dep_iso"]:
+        if best is None or leave_iso > best["leave_iso"]:
             best = cand
     return best
 
@@ -490,10 +500,14 @@ if use_shinjuku:
             # 条件が変わったときだけ上書き（手で直した時刻は消さない）
             ss.route_key = cond
             ss.train_dep = route["dep"]
-            ss.time_shinjuku = shift_time(route["dep"], -SHINJUKU_BUFFER)
+            ss.time_shinjuku = route["meet"]
         if route:
-            st.success(f"新宿 {route['dep']}発 → 会場 {route['arrive']}着（現地集合 {arrive} に間に合う一番遅い電車）")
-            st.caption("  \n".join(route["legs"] + ([f"徒歩 約{route['walk_end']}分で会場"] if route["walk_end"] else [])))
+            st.success(f"{route['board']} {route['dep']}発 → 会場 {route['arrive']}着（現地集合 {arrive} に間に合う一番遅い電車）")
+            notes = []
+            if not route["at_shinjuku"]:
+                notes.append(f"新宿駅南口から{route['board']}駅まで徒歩 約{route['walk_start']}分"
+                             f"（集合時間は南口を出る{SHINJUKU_BUFFER}分前にしています）")
+            st.caption("  \n".join(notes + route["legs"] + ([f"徒歩 約{route['walk_end']}分で会場"] if route["walk_end"] else [])))
         elif route is None:
             st.warning("現地集合に間に合う電車が見つかりませんでした。下のYahoo!乗換案内で調べてください。")
     elif API_KEY and arrive and not ss.venue_coord:
@@ -501,7 +515,7 @@ if use_shinjuku:
 
     col7, col8 = st.columns(2)
     with col7:
-        st.text_input("乗る電車の新宿発車時刻", key="train_dep", on_change=update_shinjuku,
+        st.text_input("乗る電車の発車時刻", key="train_dep", on_change=update_shinjuku,
                       placeholder="例 7:12")
     with col8:
         time_shinjuku = st.text_input(f"新宿駅南口 集合時間（発車{SHINJUKU_BUFFER}分前）",
@@ -585,7 +599,8 @@ if use_shinjuku:
     train_line = []
     if st.session_state.show_train and norm_time(st.session_state.train_dep):
         via = f"（{route['first_line']}）" if route and route["dep"] == norm_time(st.session_state.train_dep) else ""
-        train_line = [f"　※新宿 {norm_time(st.session_state.train_dep)}発の電車に乗ります{via}"]
+        board = route["board"] if via else "新宿"
+        train_line = [f"　※{board} {norm_time(st.session_state.train_dep)}発の電車に乗ります{via}"]
     lines += [f"①新宿駅南口 集合時間 {fmt(time_shinjuku) if time_shinjuku.strip() else '（調整中）'}"] + train_line + [f"②現地集合 集合時間 {fmt(time_local)}",
               "ノートのコメント欄に移動方法をお願いします。"]
 else:
