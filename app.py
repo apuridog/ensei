@@ -693,5 +693,3 @@ st.divider()
 st.subheader("📝 完成した告知文")
 st.caption("右上のアイコンでコピーできます")
 st.code(result_text, language=None)
-st.link_button("💬 LINEで送る", "https://line.me/R/share?text=" + urllib.parse.quote(result_text),
-               width="stretch")
