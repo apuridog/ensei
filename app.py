@@ -13,7 +13,17 @@ except ImportError:
     jpholiday = None
 
 st.set_page_config(page_title="遠征告知ツール", page_icon="🏀", layout="centered")
+st.markdown("""<style>
+@media (max-width: 640px) {
+  .block-container {padding-top: 2.2rem !important; padding-left: .8rem !important; padding-right: .8rem !important;}
+  h1 {font-size: 1.55rem !important;}
+  h2 {font-size: 1.2rem !important;}
+  h3 {font-size: 1.05rem !important;}
+  [data-testid="stVerticalBlock"] {gap: .6rem;}
+}
+</style>""", unsafe_allow_html=True)
 st.title("🏀 遠征告知作成ツール")
+st.markdown("[📝 完成した告知文へ ↓](#announce)")
 
 
 def check_password():
@@ -542,7 +552,7 @@ def reset_form():
 # 0. 案内文から自動入力
 # ==========================================
 with st.expander("🪄 案内文から自動入力", expanded=True):
-    st.text_area("案内文を貼り付け", height=140, key="pasted_text",
+    st.text_area("案内文を貼り付け", height=100, key="pasted_text",
                  placeholder="LINEやメールで届いた案内文をそのまま貼り付け")
     c1, c2 = st.columns(2)
     run = c1.button("✨ 自動入力", type="primary", width="stretch")
@@ -564,7 +574,7 @@ if run:
 # ==========================================
 # 1. 会場・住所
 # ==========================================
-st.header("1. 会場・住所")
+st.subheader("1. 会場・住所")
 API_KEY = rapid_key()
 venue_name = st.text_input("会場名", key="venue_name", on_change=lookup_venue, placeholder="例：江東区立亀戸中学校",
                            help="入力してEnterを押すと住所が自動で入ります")
@@ -588,7 +598,7 @@ elif quota_caption():
 # ==========================================
 # 2. 日時・スケジュール
 # ==========================================
-st.header("2. 日時・スケジュール")
+st.subheader("2. 日時・集合")
 col1, col2 = st.columns([2, 1])
 with col1:
     date = st.date_input("試合日程", key="target_date", format="YYYY/MM/DD")
@@ -614,7 +624,7 @@ with col6:
 time_shinjuku = ""
 route = None
 if use_shinjuku:
-    st.subheader("🚃 乗る電車と新宿駅南口の集合時間")
+    st.markdown("**🚃 乗る電車と新宿駅南口の集合時間**")
     st.caption("※ 自動で調べるのは電車と徒歩だけです。バスは自動では出ないので、駅から遠い会場は下の「🚌 バスを使う」で入れてください。")
     arrive = norm_time(time_local)
     ss = st.session_state
@@ -685,7 +695,7 @@ if use_shinjuku:
                 meet_label = f"新宿駅南口 {meet} 集合 ／ 現地集合 {arrive}" if meet else f"現地集合 {arrive}"
                 png = route_png(route, venue_name or "会場", address, date_label, meet_label, meet,
                                 _route_image_version())
-                with st.expander("📷 経路の画像（LINEで送れます）", expanded=True):
+                with st.expander("📷 経路の画像（タップで表示・LINEで送れます）", expanded=False):
                     st.image(png, width="stretch")
                     st.download_button("⬇️ 画像を保存", png, file_name=f"経路_{date.month}-{date.day}.png",
                                        mime="image/png", width="stretch")
@@ -736,43 +746,44 @@ else:
 
 
 # ==========================================
-# 3. カテゴリー・参加費
+# 3〜5. カテゴリー・参加費／駐車場・注意事項／緊急連絡先（折りたたみ）
 # ==========================================
-st.header("3. カテゴリー・参加費")
-col7, col8 = st.columns(2)
-with col7:
-    gender = st.selectbox("性別", GENDERS, key="gender")
-with col8:
-    age_group = st.selectbox("年代", AGE_GROUPS, key="age_group")
-if age_group == "その他（手入力）":
-    age_group = st.text_input("年代（手入力）", key="age_custom", placeholder="例：U11")
+st.subheader("3. その他の項目")
+ss = st.session_state
+_age = ss.get("age_custom") if ss.get("age_group") == "その他（手入力）" else ss.get("age_group")
+_fee = ss.get("fee") if ss.get("fee_option") == "有り（手入力）" else "無し"
+_contact = ss.get("contact_choice") or (list(CONTACTS)[0] if CONTACTS else "")
+st.caption(f"今の設定：{ss.get('gender', '')}{_age or ''}／参加費 {_fee}／駐車場 {str(ss.get('parking_status', '')).split('（')[0]}"
+           f"／連絡先 {_contact}　（変えるときはタップして開く）")
 
-fee_option = st.radio("参加費", ["無し", "有り（手入力）"], horizontal=True, key="fee_option")
-fee = st.text_input("金額", key="fee") if fee_option == "有り（手入力）" else "無し"
+with st.expander("👥 カテゴリー・参加費"):
+    col7, col8 = st.columns(2)
+    with col7:
+        gender = st.selectbox("性別", GENDERS, key="gender")
+    with col8:
+        age_group = st.selectbox("年代", AGE_GROUPS, key="age_group")
+    if age_group == "その他（手入力）":
+        age_group = st.text_input("年代（手入力）", key="age_custom", placeholder="例：U11")
+    fee_option = st.radio("参加費", ["無し", "有り（手入力）"], horizontal=True, key="fee_option")
+    fee = st.text_input("金額", key="fee") if fee_option == "有り（手入力）" else "無し"
 
-# ==========================================
-# 4. 駐車場・注意事項
-# ==========================================
-st.header("4. 駐車場・注意事項")
-parking_status = st.radio("駐車場の有無", PARKING_OPTIONS, horizontal=True, key="parking_status")
-parking_notes = st.text_input("駐車場の注意点（任意）", key="parking_notes")
-venue_notes = st.text_area("会場の注意事項（任意）", key="venue_notes", placeholder="例：上履き必須、観覧は2階のみ")
-extra_notes = st.text_area("その他の連絡（任意）", key="extra_notes", placeholder="例：昼食持参、白黒ユニフォーム")
+with st.expander("🅿️ 駐車場・注意事項"):
+    parking_status = st.radio("駐車場の有無", PARKING_OPTIONS, horizontal=True, key="parking_status")
+    parking_notes = st.text_input("駐車場の注意点（任意）", key="parking_notes")
+    venue_notes = st.text_area("会場の注意事項（任意）", key="venue_notes", placeholder="例：上履き必須、観覧は2階のみ")
+    extra_notes = st.text_area("その他の連絡（任意）", key="extra_notes", placeholder="例：昼食持参、白黒ユニフォーム")
 
-# ==========================================
-# 5. 緊急連絡先
-# ==========================================
-st.header("5. 緊急連絡先")
-if len(CONTACTS) == 1:
-    st.caption("※ 連絡先が未登録です（StreamlitのSecretsに [contacts] を登録すると選べるようになります）")
-contact_choice = st.selectbox("担当者を選択", list(CONTACTS.keys()))
-col9, col10 = st.columns(2)
-default_name = "" if contact_choice == "その他" else contact_choice
-with col9:
-    # 担当者を切り替えると名前・電話番号も切り替わる
-    contact_name = st.text_input("担当者名", default_name, key=f"cname_{contact_choice}")
-with col10:
-    contact_phone = st.text_input("電話番号", CONTACTS.get(contact_choice, ""), key=f"cphone_{contact_choice}")
+with st.expander("📞 緊急連絡先"):
+    if len(CONTACTS) == 1:
+        st.caption("※ 連絡先が未登録です（StreamlitのSecretsに [contacts] を登録すると選べるようになります）")
+    contact_choice = st.selectbox("担当者を選択", list(CONTACTS.keys()), key="contact_choice")
+    col9, col10 = st.columns(2)
+    default_name = "" if contact_choice == "その他" else contact_choice
+    with col9:
+        # 担当者を切り替えると名前・電話番号も切り替わる
+        contact_name = st.text_input("担当者名", default_name, key=f"cname_{contact_choice}")
+    with col10:
+        contact_phone = st.text_input("電話番号", CONTACTS.get(contact_choice, ""), key=f"cphone_{contact_choice}")
 
 # ==========================================
 # 告知文の組み立て
@@ -810,6 +821,6 @@ lines += ["", "＜緊急連絡先＞", f"・{contact_name}", contact_phone,
 result_text = "\n".join(lines)
 
 st.divider()
-st.subheader("📝 完成した告知文")
+st.subheader("📝 完成した告知文", anchor="announce")
 st.caption("右上のアイコンでコピーできます")
 st.code(result_text, language=None)
