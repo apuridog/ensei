@@ -50,8 +50,8 @@ CONTACTS = load_contacts()
 # ==========================================
 DEFAULTS = {
     "target_date": date_cls.today(),
-    "venue_name": "江戸川区立小松川第二中学校",
-    "address": "東京都江戸川区小松川２丁目１０−２",
+    "venue_name": "",
+    "address": "",
     "use_shinjuku": True,
     "time_shinjuku": "6:50",
     "time_local": "7:50",
@@ -379,7 +379,7 @@ if run:
 # ==========================================
 st.header("1. 会場・住所")
 API_KEY = rapid_key()
-venue_name = st.text_input("会場名", key="venue_name", on_change=lookup_venue,
+venue_name = st.text_input("会場名", key="venue_name", on_change=lookup_venue, placeholder="例：江東区立亀戸中学校",
                            help="入力してEnterを押すと住所が自動で入ります")
 if "_venue_msg" in st.session_state:
     kind, msg = st.session_state.pop("_venue_msg")
@@ -388,7 +388,7 @@ cands = st.session_state.venue_cands
 if len(cands) > 1:
     st.selectbox("候補が複数あります。正しい会場を選んでください", range(len(cands)), key="venue_pick",
                  format_func=lambda i: f"{cands[i]['name']}（{cands[i]['address']}）", on_change=pick_venue)
-address = st.text_input("会場住所", key="address")
+address = st.text_input("会場住所", key="address", placeholder="例：東京都江東区亀戸9-2-2")
 st.link_button(
     "📍 Googleマップで確認",
     "https://www.google.com/maps/search/?api=1&query=" + urllib.parse.quote(address or venue_name or "体育館"),
