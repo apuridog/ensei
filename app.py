@@ -15,6 +15,35 @@ except ImportError:
 st.set_page_config(page_title="遠征告知ツール", page_icon="🏀", layout="centered")
 st.title("🏀 遠征告知作成ツール")
 
+
+def check_password():
+    """Secrets に APP_PASSWORD があれば合言葉を聞く。一度入れたらURLに印がつくので、
+    そのURLをブックマーク・チームで共有すれば次から入力不要。"""
+    import hashlib
+    try:
+        pw = st.secrets.get("APP_PASSWORD")
+    except Exception:
+        pw = None
+    if not pw:
+        return
+    token = hashlib.sha256(f"ensei:{pw}".encode()).hexdigest()[:16]
+    if st.session_state.get("_authed") or st.query_params.get("k") == token:
+        st.session_state["_authed"] = True
+        st.query_params["k"] = token
+        return
+    entered = st.text_input("合言葉", type="password", placeholder="チームの合言葉を入力")
+    if entered:
+        if entered == pw:
+            st.session_state["_authed"] = True
+            st.query_params["k"] = token
+            st.rerun()
+        st.error("合言葉が違います")
+    st.caption("合言葉を入れたあとのページをブックマークすると、次からは入力しなくて大丈夫です")
+    st.stop()
+
+
+check_password()
+
 # ==========================================
 # 定数
 # ==========================================
@@ -38,15 +67,15 @@ API_NAMES = {SPOT_HOST: "住所検索（NAVITIME Spot）", ROUTE_HOST: "電車�
 
 
 def load_contacts():
-    """緊急連絡先。Streamlit の Secrets に [contacts] があればそちらを優先する。"""
+    """緊急連絡先は Streamlit の Secrets の [contacts] から読む（公開リポジトリに電話番号を置かない）。"""
+    contacts = {}
     try:
         if "contacts" in st.secrets:
-            contacts = dict(st.secrets["contacts"])
-            contacts["その他"] = ""
-            return contacts
+            contacts = {str(k): str(v) for k, v in st.secrets["contacts"].items()}
     except Exception:
         pass
-    return {"鎌田": "080-4835-1204", "髙草": "080-2335-6985", "佐藤": "080-7838-1444", "その他": ""}
+    contacts["その他"] = ""
+    return contacts
 
 
 CONTACTS = load_contacts()
@@ -61,8 +90,8 @@ DEFAULTS = {
     "use_shinjuku": True,
     "time_shinjuku": "6:50",
     "time_local": "7:50",
-    "match_start": "8:00",
-    "match_end": "12:30",
+    "match_start": "",
+    "match_end": "",
     "gender": "男子",
     "age_group": "U10",
     "age_custom": "",
@@ -689,8 +718,8 @@ if use_shinjuku:
 bad = [label for label, val, on in [
     ("新宿集合", time_shinjuku, use_shinjuku and bool(time_shinjuku.strip())),
     ("現地集合", time_local, bool(time_local.strip())),
-    ("試合開始", match_start, True),
-    ("試合終了", match_end, True),
+    ("試合開始", match_start, bool(match_start.strip())),
+    ("試合終了", match_end, bool(match_end.strip())),
 ] if on and norm_time(val) is None]
 if not time_local.strip():
     st.info("現地集合の時間を入れてください。", icon="⏰")
@@ -700,9 +729,9 @@ else:
     to_min = lambda t: int(norm_time(t).split(":")[0]) * 60 + int(norm_time(t).split(":")[1])
     if use_shinjuku and time_shinjuku.strip() and to_min(time_shinjuku) >= to_min(time_local):
         st.warning("⚠️ 新宿集合が現地集合より後になっています。")
-    if to_min(time_local) > to_min(match_start):
+    if match_start.strip() and to_min(time_local) > to_min(match_start):
         st.warning("⚠️ 現地集合が試合開始より後になっています。")
-    if to_min(match_start) >= to_min(match_end):
+    if match_start.strip() and match_end.strip() and to_min(match_start) >= to_min(match_end):
         st.warning("⚠️ 試合終了が試合開始より前になっています。")
 
 
@@ -734,6 +763,8 @@ extra_notes = st.text_area("その他の連絡（任意）", key="extra_notes", 
 # 5. 緊急連絡先
 # ==========================================
 st.header("5. 緊急連絡先")
+if len(CONTACTS) == 1:
+    st.caption("※ 連絡先が未登録です（StreamlitのSecretsに [contacts] を登録すると選べるようになります）")
 contact_choice = st.selectbox("担当者を選択", list(CONTACTS.keys()))
 col9, col10 = st.columns(2)
 default_name = "" if contact_choice == "その他" else contact_choice
@@ -761,7 +792,8 @@ if use_shinjuku:
 else:
     lines += [f"・現地集合 集合時間 {fmt(time_local)}"]
 lines += ["", "＜カテゴリー＞", f"{gender}{age_group}",
-          "", "＜試合時間（予定）＞", f"・{fmt(match_start)}~{fmt(match_end)}",
+          "", "＜試合時間（予定）＞",
+          f"・{fmt(match_start)}~{fmt(match_end)}" if match_start.strip() or match_end.strip() else "・（調整中）",
           "", "＜参加費＞", fee,
           "", "＜試合会場＞", f"・{venue_name}"]
 if address:
