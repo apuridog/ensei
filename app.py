@@ -1,4 +1,5 @@
 import re
+import time
 import urllib.parse
 from datetime import date as date_cls, datetime
 
@@ -29,6 +30,8 @@ SPOT_HOST = "navitime-spot.p.rapidapi.com"             # 会場名 → 住所・
 ROUTE_HOST = "navitime-route-totalnavi.p.rapidapi.com"  # 乗換検索（ドアtoドア）
 SHINJUKU_COORD = "35.6876,139.7005"   # 新宿駅南口
 TOKYO_COORD = "35.6812,139.7671"      # 会場検索で東京周辺を優先するための基準点
+QUOTA_STOP = 20   # 無料枠（月500回）の残りがこの回数以下になったら自動検索を止める
+API_NAMES = {SPOT_HOST: "住所検索（NAVITIME Spot）", ROUTE_HOST: "電車検索（NAVITIME Route）"}
 
 
 def load_contacts():
@@ -205,11 +208,55 @@ def rapid_key():
         return None
 
 
+@st.cache_resource
+def quota_store():
+    """APIごとの今月の残り回数（RapidAPIの応答ヘッダーから記録。全利用者で共有）。"""
+    return {}
+
+
+class QuotaLow(Exception):
+    pass
+
+
+def quota_ok(host):
+    q = quota_store().get(host)
+    if not q or q["remaining"] > QUOTA_STOP:
+        return True
+    # 止めてから1日たったら1回だけ確認する（枠がリセットされていれば再開）
+    return time.time() - q["at"] > 24 * 3600
+
+
 def rapid_get(host, path, params, key):
+    if not quota_ok(host):
+        raise QuotaLow(f"{API_NAMES[host]}の今月の無料枠が残りわずかなので、自動検索を止めています")
     r = requests.get(f"https://{host}{path}", params=params, timeout=20,
                      headers={"X-RapidAPI-Key": key, "X-RapidAPI-Host": host})
+    h = {k.lower(): v for k, v in r.headers.items()}
+    if "x-ratelimit-requests-remaining" in h:
+        try:
+            quota_store()[host] = {"remaining": int(h["x-ratelimit-requests-remaining"]),
+                                   "limit": int(h.get("x-ratelimit-requests-limit", 0)),
+                                   "at": time.time()}
+        except ValueError:
+            pass
+    if r.status_code == 403:
+        raise RuntimeError(f"{API_NAMES[host]}が使えません。RapidAPIでこのサービスの Basic（無料）プランに申し込んでいるか確認してください")
+    if r.status_code == 429:
+        raise RuntimeError(f"{API_NAMES[host]}の今月の無料枠を使い切りました（来月また使えます）")
     r.raise_for_status()
     return r.json()
+
+
+def short_err(e):
+    if isinstance(e, requests.RequestException):
+        return "通信エラー"
+    return str(e)
+
+
+def quota_caption():
+    q = quota_store()
+    parts = [f"{API_NAMES[h].split('（')[0]} 残り{v['remaining']}回" for h, v in q.items()]
+    return "今月の無料枠：" + "／".join(parts) if parts else ""
 
 
 @st.cache_data(ttl=7 * 24 * 3600, show_spinner=False)
@@ -277,7 +324,7 @@ def lookup_venue():
     try:
         cands = search_spot(word, key)
     except Exception as e:
-        ss["_venue_msg"] = ("warning", f"住所の自動取得に失敗しました（{e}）。手入力してください。")
+        ss["_venue_msg"] = ("warning", f"住所を自動で取れませんでした：{short_err(e)}。手入力してください。")
         return
     if not cands:
         ss.address = ""
@@ -395,6 +442,8 @@ st.link_button(
 )
 if not API_KEY:
     st.caption("※ APIキー未設定のため、住所の自動入力と電車の自動計算はオフです")
+elif quota_caption():
+    st.caption("📊 " + quota_caption() + f"（残り{QUOTA_STOP}回で自動停止・超えても課金はされません）")
 
 # ==========================================
 # 2. 日時・スケジュール
@@ -435,7 +484,7 @@ if use_shinjuku:
                 route = find_train(lat, lon, date.isoformat(), arrive, API_KEY)
         except Exception as e:
             route = False
-            st.warning(f"電車の自動検索に失敗しました（{e}）。下のYahoo!乗換案内で調べてください。")
+            st.warning(f"電車を自動で調べられませんでした：{short_err(e)}。下のYahoo!乗換案内で調べてください。")
         cond = (lat, lon, date.isoformat(), arrive)
         if route and ss.route_key != cond:
             # 条件が変わったときだけ上書き（手で直した時刻は消さない）
