@@ -52,6 +52,14 @@ def _minutes(a, b):
     return int((datetime.fromisoformat(b) - datetime.fromisoformat(a)).total_seconds() // 60)
 
 
+def _plat(v):
+    """'3' → '3番線'。'3番線' や '2番のりば' はそのまま。"""
+    v = (v or "").strip()
+    if not v:
+        return ""
+    return v if v.endswith(("番線", "のりば", "ホーム")) else f"{v}番線"
+
+
 def _fit(draw, text, font, max_w):
     """長すぎる文字列は末尾を「…」で切る。"""
     if draw.textlength(text, font=font) <= max_w:
@@ -151,7 +159,9 @@ def render_route(route, title, address, date_label, meet_label="", meet_time=Non
                 d.text((TEXT_X + w + 18, y + 8), _fit(d, f"{s['dest']}行", f_body, RIGHT - TEXT_X - w - 18),
                        font=f_body, fill=INK)
             y += 66
-            info = "・".join(x for x in (s.get("platform") and f"{s['platform']}番線", s.get("type"),
+            on, off = _plat(s.get("platform")), _plat(s.get("arr_platform"))
+            plat = (f"{on}発 → {off}着" if on and off else f"{on}発" if on else f"{off}着" if off else None)
+            info = "・".join(x for x in (plat, s.get("type"),
                                           s.get("getoff") and f"おすすめ車両 {s['getoff']}") if x)
             if info:
                 d.text((TEXT_X, y), info, font=f_small, fill=SUB)

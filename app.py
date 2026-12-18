@@ -1,3 +1,4 @@
+import copy
 import re
 import time
 import unicodedata
@@ -346,6 +347,7 @@ def _ride_info(sec, prev_point, next_point):
     return {"kind": "ride", "line": nfkc(tr.get("name") or sec.get("line_name", "")),
             "color": tr.get("color"), "dest": nfkc(dest), "type": nfkc(tr.get("type")),
             "getoff": nfkc(tr.get("getoff")), "platform": nfkc(prev_point.get("start_platform")),
+            "arr_platform": nfkc(next_point.get("goal_platform")),
             "stops": len(stops) if names else None,
             "minutes": sec.get("time") or 0, "from_time": sec["from_time"], "to_time": sec["to_time"]}
 
@@ -688,6 +690,26 @@ if use_shinjuku:
                              f"（集合時間は南口を出る{SHINJUKU_BUFFER}分前にしています）")
             st.caption("  \n".join(notes + route["legs"] + ([f"徒歩 約{route['walk_end']}分で会場"] if route["walk_end"] else [])
                                     + (["※ 運賃は電車のみ（バス代は別）"] if route.get("has_bus") else [])))
+            # 番線（自動で取れないことが多いので手入力もできる。入れたものは画像に載る）
+            route = copy.deepcopy(route)
+            steps_ = route["steps"]
+            ride_idx = [i for i, x in enumerate(steps_) if x["kind"] == "ride" and not x.get("bus")]
+            if ride_idx:
+                pk = abs(hash(str(cond))) % 10**8
+                missing = any(not steps_[i].get("platform") for i in ride_idx)
+                with st.expander("🚉 番線（乗る・降りる）を入れる ― 画像に載ります", expanded=False):
+                    if missing:
+                        st.caption("番線は自動で取れないことが多いです。Yahoo!乗換案内などで見て入れてください（数字だけでOK）。")
+                    for n, i in enumerate(ride_idx):
+                        x = steps_[i]
+                        frm = next((y["name"] for y in reversed(steps_[:i]) if y["kind"] in ("station", "start")), "")
+                        to = next((y["name"] for y in steps_[i + 1:] if y["kind"] in ("station", "goal")), "")
+                        st.markdown(f"**{x['line']}**　{frm} → {to}")
+                        c1, c2 = st.columns(2)
+                        x["platform"] = nfkc(c1.text_input(f"{frm}で乗る番線", value=x.get("platform") or "",
+                                                           key=f"pf_{pk}_{n}_on", placeholder="例 3")).strip()
+                        x["arr_platform"] = nfkc(c2.text_input(f"{to}に着く番線", value=x.get("arr_platform") or "",
+                                                               key=f"pf_{pk}_{n}_off", placeholder="例 5")).strip()
             # 経路の画像（LINEで送れる）
             try:
                 date_label = f"{date.month}/{date.day}({WEEKDAYS[date.weekday()]})"
