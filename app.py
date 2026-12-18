@@ -417,20 +417,6 @@ def find_train(lat, lon, date_iso, arrive, _key):
     return best
 
 
-def _route_image_version():
-    import os
-    return os.path.getmtime(os.path.join(os.path.dirname(os.path.abspath(__file__)), "route_image.py"))
-
-
-@st.cache_data(show_spinner=False, max_entries=50)
-def route_png(route, title, address, date_label, meet_label, meet_time=None, version=None):
-    # 更新後も古い画像コードが残らないよう、毎回読み直す（結果はキャッシュ）
-    import importlib
-    import route_image
-    importlib.reload(route_image)
-    return route_image.render_route(route, title, address, date_label, meet_label, meet_time)
-
-
 def params_for_yahoo(d, arrive_hm, to):
     p = {"from": "新宿駅", "to": to, "type": "4"}  # type=4：到着時刻指定
     t = norm_time(arrive_hm)
@@ -654,7 +640,7 @@ if use_shinjuku:
             long_walk = route["walk_end"] >= BUS_WALK_MIN
             if long_walk and not ss.use_bus:
                 st.warning(f"🚌 {alight}駅から会場まで徒歩 約{route['walk_end']}分です。バスを使うと早いかもしれません。")
-            with st.expander("🚌 バスを使う（バス停と時刻を入れると、電車・集合時間・画像に反映）",
+            with st.expander("🚌 バスを使う（バス停と時刻を入れると、電車と新宿集合に反映）",
                              expanded=long_walk or ss.use_bus):
                 yparams = {"from": f"{alight}駅" if alight else "新宿駅", "to": address or venue_name, "type": "4",
                            "y": date.year, "m": f"{date.month:02}", "d": f"{date.day:02}",
@@ -700,110 +686,29 @@ if use_shinjuku:
                              f"（集合時間は南口を出る{SHINJUKU_BUFFER}分前にしています）")
             st.caption("  \n".join(notes + route["legs"] + ([f"徒歩 約{route['walk_end']}分で会場"] if route["walk_end"] else [])
                                     + (["※ 運賃は電車のみ（バス代は別）"] if route.get("has_bus") else [])))
-            # 実際の電車に合わせる（時刻・番線）
-            # 無料のNAVITIMEは平均所要時間による「目安の時刻」なので、実際の電車の時刻・番線を
-            # Googleマップ／Yahoo!乗換案内で見て入れてもらう。入れた内容は画像と集合時間に反映。
-            route = copy.deepcopy(route)
-            steps_ = route["steps"]
-            ride_idx = [i for i, x in enumerate(steps_) if x["kind"] == "ride" and not x.get("bus")]
-            if ride_idx:
-                pk = abs(hash(str(cond))) % 10**8
-                confirmed = ss.get(f"pf_{pk}_ok", False)
-                if not confirmed:
-                    st.warning("⚠️ 上の時刻は**目安**です（平均所要時間で計算しているので、実際にはその時刻の電車がないことがあります）。"
-                               "下の「🚉 実際の電車に合わせる」で、本当の時刻と番線を入れてください。")
-                with st.expander("🚉 実際の電車に合わせる（時刻・番線）― 画像と集合時間に反映", expanded=not confirmed):
-                    gq = {"api": "1", "origin": "新宿駅", "destination": address or venue_name, "travelmode": "transit"}
-                    l1, l2 = st.columns(2)
-                    l1.link_button("🗺️ Googleマップで見る", "https://www.google.com/maps/dir/?" + urllib.parse.urlencode(gq),
-                                   width="stretch")
-                    l2.link_button("🟩 Yahoo!乗換案内で見る",
-                                   "https://transit.yahoo.co.jp/search/result?" + urllib.parse.urlencode(params_for_yahoo(date, arrive, address or venue_name)),
-                                   width="stretch")
-                    st.caption("同じ乗り換えの電車の「発車・到着時刻」「行き先」「番線」を入れてください（番線は数字だけでOK、空欄なら画像に出ません）。")
-                    for n, i in enumerate(ride_idx):
-                        x = steps_[i]
-                        j = next((k for k in range(i - 1, -1, -1) if steps_[k]["kind"] in ("station", "start")), None)
-                        k2 = next((k for k in range(i + 1, len(steps_)) if steps_[k]["kind"] in ("station", "goal")), None)
-                        frm = steps_[j]["name"] if j is not None else ""
-                        to = steps_[k2].get("name", "会場") if k2 is not None else ""
-                        st.markdown(f"**{n + 1}. {x['line']}**　{frm} → {to}")
-                        c1, c2 = st.columns(2)
-                        dep_t = c1.text_input(f"{frm} 発車時刻", value=hm(x["from_time"]), key=f"pf_{pk}_{n}_dep")
-                        x["platform"] = nfkc(c2.text_input(f"{frm}で乗る番線", value=x.get("platform") or "",
-                                                           key=f"pf_{pk}_{n}_on", placeholder="例 15")).strip()
-                        x["dest"] = nfkc(st.text_input("行き先", value=x.get("dest") or "", key=f"pf_{pk}_{n}_dest",
-                                                       placeholder="例 取手")).strip().removesuffix("行") or None
-                        c3, c4 = st.columns(2)
-                        arr_t = c3.text_input(f"{to} 到着時刻", value=hm(x["to_time"]), key=f"pf_{pk}_{n}_arr")
-                        x["arr_platform"] = nfkc(c4.text_input(f"{to}に着く番線", value=x.get("arr_platform") or "",
-                                                               key=f"pf_{pk}_{n}_off", placeholder="例 10")).strip()
-                        # 入れた時刻を経路に反映
-                        if norm_time(dep_t):
-                            x["from_time"] = iso_at(date, dep_t)
-                            if j is not None and steps_[j]["kind"] == "station":
-                                steps_[j]["dep"] = x["from_time"]
-                        if norm_time(arr_t):
-                            x["to_time"] = iso_at(date, arr_t)
-                            if k2 is not None and steps_[k2]["kind"] == "station":
-                                steps_[k2]["arr"] = x["to_time"]
-                        x["minutes"] = max(int((datetime.fromisoformat(x["to_time"]) -
-                                                datetime.fromisoformat(x["from_time"])).total_seconds() // 60), 0)
-                    st.checkbox("実際の時刻を確認した（画像の「目安」の表示が消えます）", key=f"pf_{pk}_ok")
-                # 出発（南口）と到着（会場）の時刻も合わせる
-                first, last = steps_[ride_idx[0]], steps_[ride_idx[-1]]
-                if steps_[0]["kind"] == "start":
-                    steps_[0]["time"] = (datetime.fromisoformat(first["from_time"]) -
-                                         timedelta(minutes=route.get("walk_start") or 0)).isoformat()
-                if not route.get("has_bus") and steps_[-1]["kind"] == "goal":
-                    steps_[-1]["time"] = (datetime.fromisoformat(last["to_time"]) +
-                                          timedelta(minutes=route.get("walk_end") or 0)).isoformat()
-                route["confirmed"] = confirmed
-                route["dep"] = hm(first["from_time"])
-                route["arrive"] = hm(steps_[-1]["time"])
-                # 1本目の発車時刻を変えたら、新宿集合も決め直す（新宿駅から乗るなら発車10分前、それ以外は南口を出る10分前）
-                dep0 = hm(first["from_time"])
-                if ss.get(f"_dep0_{pk}") != dep0:
-                    if ss.get(f"_dep0_{pk}") is not None:
-                        ss.train_dep = dep0
-                        ss.time_shinjuku = shift_time(dep0 if route["at_shinjuku"] else hm(steps_[0]["time"]),
-                                                      -SHINJUKU_BUFFER)
-                    ss[f"_dep0_{pk}"] = dep0
-            # 経路の画像（LINEで送れる）
-            try:
-                date_label = f"{date.month}/{date.day}({WEEKDAYS[date.weekday()]})"
-                meet = norm_time(ss.get("time_shinjuku", ""))
-                meet_label = f"新宿駅南口 {meet} 集合 ／ 現地集合 {arrive}" if meet else f"現地集合 {arrive}"
-                png = route_png(route, venue_name or "会場", address, date_label, meet_label, meet,
-                                _route_image_version())
-                with st.expander("📷 経路の画像（タップで表示・LINEで送れます）", expanded=False):
-                    st.image(png, width="stretch")
-                    st.download_button("⬇️ 画像を保存", png, file_name=f"経路_{date.month}-{date.day}.png",
-                                       mime="image/png", width="stretch")
-                    st.caption("スマホでは画像を長押しして「写真に保存」でもOKです")
-            except Exception as e:
-                st.caption(f"（経路の画像を作れませんでした：{e}）")
         elif route is None:
             st.warning("現地集合に間に合う電車が見つかりませんでした。下のYahoo!乗換案内で調べてください。")
     elif API_KEY and arrive and not ss.venue_coord:
         st.info("会場名を入れてEnterを押すと、住所と電車を自動で調べます。", icon="🚃")
 
+    st.markdown("**実際の電車を確認**（上の時刻は目安です。乗換案内で見て、ルートのスクショをLINEで共有してください）")
+    l1, l2 = st.columns(2)
+    l1.link_button("🟩 Yahoo!乗換案内で見る",
+                   "https://transit.yahoo.co.jp/search/result?" + urllib.parse.urlencode(
+                       params_for_yahoo(date, time_local, address or venue_name)), width="stretch")
+    l2.link_button("🗺️ Googleマップで見る", "https://www.google.com/maps/dir/?" + urllib.parse.urlencode(
+        {"api": "1", "origin": "新宿駅", "destination": address or venue_name, "travelmode": "transit"}),
+        width="stretch")
     col7, col8 = st.columns(2)
     with col7:
-        st.text_input("乗る電車の発車時刻", key="train_dep", on_change=update_shinjuku,
-                      placeholder="例 7:12")
+        st.text_input("実際に乗る電車の新宿発車時刻", key="train_dep", on_change=update_shinjuku,
+                      placeholder="例 7:10")
     with col8:
         time_shinjuku = st.text_input(f"新宿駅南口 集合時間（発車{SHINJUKU_BUFFER}分前）",
                                       key="time_shinjuku")
+    if API_KEY and route:
+        st.caption("※ 自動で入る発車時刻は目安です。Yahoo!・Googleマップで見た実際の発車時刻に直すと、新宿集合も直ります。")
     st.checkbox("告知文に乗る電車を載せる", key="show_train")
-
-    params = {"from": "新宿駅", "to": address or venue_name, "type": "4"}  # type=4：到着時刻指定
-    if arrive:
-        hh, mm = arrive.split(":")
-        params.update({"y": date.year, "m": f"{date.month:02}", "d": f"{date.day:02}",
-                       "hh": f"{int(hh):02}", "m1": mm[0], "m2": mm[1]})
-    st.link_button("🟩 Yahoo!乗換案内で確認",
-                   "https://transit.yahoo.co.jp/search/result?" + urllib.parse.urlencode(params))
 
 # 時刻の入力チェック
 bad = [label for label, val, on in [
