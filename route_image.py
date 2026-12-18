@@ -82,6 +82,12 @@ def render_route(route, title, address, date_label, meet_label="", meet_time=Non
     total = _minutes(steps[0]["time"], steps[-1]["time"])
     h, m = divmod(total, 60)
     d.text((PAD, y), f"{h}時間{m}分" if h else f"{m}分", font=f_title, fill=INK)
+    if not route.get("confirmed"):
+        tag = "時刻は目安"
+        tx = PAD + d.textlength(f"{h}時間{m}分" if h else f"{m}分", font=f_title) + 24
+        tw = d.textlength(tag, font=f_small) + 28
+        d.rounded_rectangle((tx, y + 8, tx + tw, y + 50), 10, fill=(255, 243, 224))
+        d.text((tx + 14, y + 13), tag, font=f_small, fill=(217, 108, 0))
     y += 70
     start_label = f"{meet_time}集合" if meet_time else f"{_hm(steps[0]['time'])}発"
     sub = f"{date_label}　{start_label} → {_hm(steps[-1]['time'])}着"
@@ -203,7 +209,9 @@ def render_route(route, title, address, date_label, meet_label="", meet_time=Non
         k += 1
 
     y += 10
-    d.text((PAD, y), "※ 乗換案内：NAVITIME　時刻は当日の運行状況で変わることがあります", font=f_small, fill=SUB)
+    note = ("※ 時刻は当日の運行状況で変わることがあります" if route.get("confirmed") else
+            "※ 時刻は目安です。実際の電車は乗換案内で確認してください")
+    d.text((PAD, y), note, font=f_small, fill=SUB if route.get("confirmed") else (217, 108, 0))
     y += 60
     out = img.crop((0, 0, W, y))
     buf = io.BytesIO()
